@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	clocktesting "k8s.io/utils/clock/testing"
 	"k8s.io/utils/diff"
+	"k8s.io/utils/exec"
 
 	configv1 "github.com/openshift/api/config/v1"
 	imagev1 "github.com/openshift/api/image/v1"
@@ -870,6 +871,13 @@ func TestGatherTimedOut(t *testing.T) {
 			parentCtx: context.Background(),
 			gatherCtx: context.Background(),
 			err:       fmt.Errorf("boom"),
+			expected:  false,
+		},
+		{
+			name:      "when the container terminated with an exit code as the deadline fired it should not be a timeout",
+			parentCtx: context.Background(),
+			gatherCtx: expired,
+			err:       &exec.CodeExitError{Err: fmt.Errorf("unexpectedly terminated"), Code: 1},
 			expected:  false,
 		},
 	}

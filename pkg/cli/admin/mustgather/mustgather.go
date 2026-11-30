@@ -946,6 +946,14 @@ func gatherTimedOut(parentCtx, gatherCtx context.Context, err error) bool {
 	if err == nil || parentCtx.Err() != nil {
 		return false
 	}
+	// A CodeExitError means the gather container actually terminated with a
+	// definitive exit code. Surface that failure (with its exit code, reason and
+	// message) even when the deadline fired at about the same time, rather than
+	// masking it as a timeout.
+	var codeExitErr *exec.CodeExitError
+	if errors.As(err, &codeExitErr) {
+		return false
+	}
 	return errors.Is(err, context.DeadlineExceeded) || gatherCtx.Err() != nil
 }
 
