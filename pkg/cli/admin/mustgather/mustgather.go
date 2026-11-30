@@ -882,24 +882,48 @@ func (o *MustGatherOptions) processNextWorkItem(ctx context.Context, ns string, 
 		log("gather did not start: %s", err)
 		return fmt.Errorf("gather did not start for pod %s: %w", pod.Name, err)
 	}
+
+	// Bound the gather execution phase (log streaming + completion check) with a
+	// single deadline derived from --timeout. getGatherContainerLogs follows the
+	// gather container logs with no deadline of its own, so a plug-in that stays
+	// Running and keeps its log stream open (for example one blocked on an
+	// `oc debug` against a NotReady node, while still emitting periodic output)
+	// would otherwise keep the client in log-following forever and never reach
+	// the timed completion check below. Sharing one deadline across both phases
+	// makes --timeout actually bound the whole gather, which is what the flag's
+	// help text already promises.
+	gatherCtx, cancelGather := context.WithTimeout(ctx, o.Timeout)
+	defer cancelGather()
+
 	// stream gather container logs
-	if err := o.getGatherContainerLogs(ctx, pod); err != nil {
-		if !errors.Is(err, context.Canceled) {
+	if err := o.getGatherContainerLogs(gatherCtx, pod); err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			log("gather logs unavailable: %v", err)
 		}
 	}
 
 	// wait for pod to be running (gather has completed)
 	log("waiting for gather to complete")
-	if err := o.waitForGatherToComplete(ctx, pod); err != nil {
-		log("gather never finished: %v", err)
-		if exiterr, ok := err.(*exec.CodeExitError); ok {
-			return exiterr
+	var gatherErr error
+	if err := o.waitForGatherToComplete(gatherCtx, pod); err != nil {
+		if gatherTimedOut(ctx, gatherCtx, err) {
+			// The plug-in exceeded --timeout and is likely stuck. Report which
+			// image did not finish, but fall through so we still copy whatever
+			// output it already produced and let other plug-in images complete.
+			log("gather for plug-in image %s did not complete within --timeout=%s and may be stuck; collecting any partial output. Re-run with a larger --timeout if this gather is expected to take longer.", pod.Spec.Containers[0].Image, o.Timeout)
+			gatherErr = fmt.Errorf("gather did not complete within --timeout=%s for plug-in image %s (pod %s); collected partial output", o.Timeout, pod.Spec.Containers[0].Image, pod.Name)
+		} else {
+			log("gather never finished: %v", err)
+			if exiterr, ok := err.(*exec.CodeExitError); ok {
+				return exiterr
+			}
+			return fmt.Errorf("gather never finished for pod %s: %s", pod.Name, err)
 		}
-		return fmt.Errorf("gather never finished for pod %s: %s", pod.Name, err)
 	}
 
-	// copy the gathered files into the local destination dir
+	// copy the gathered files into the local destination dir. Use the parent ctx
+	// (not the possibly-expired gather deadline) so partial output from a stuck
+	// plug-in is still preserved.
 	log("downloading gather output")
 	pod, err = o.Client.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if err != nil {
@@ -910,7 +934,19 @@ func (o *MustGatherOptions) processNextWorkItem(ctx context.Context, ns string, 
 		log("gather output not downloaded: %v\n", err)
 		return fmt.Errorf("unable to download output from pod %s: %s", pod.Name, err)
 	}
-	return nil
+	return gatherErr
+}
+
+// gatherTimedOut reports whether a gather-phase error was caused by the
+// per-plug-in --timeout deadline (gatherCtx) firing, as opposed to the whole
+// command being cancelled by the user (parentCtx) or the gather failing for some
+// other reason. When it returns true the plug-in is likely stuck: the caller
+// should report the image but still preserve any partial output it produced.
+func gatherTimedOut(parentCtx, gatherCtx context.Context, err error) bool {
+	if err == nil || parentCtx.Err() != nil {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || gatherCtx.Err() != nil
 }
 
 func (o *MustGatherOptions) newPodOutLogger(out io.Writer, podName string) func(string, ...interface{}) {
