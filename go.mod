@@ -204,3 +204,5 @@ require (
 replace github.com/apcera/gssapi => github.com/openshift/gssapi v0.0.0-20161010215902-5fb4217df13b
 
 replace golang.org/x/net => github.com/openshift-sustaining/net v0.50.0-sec.4
+
+replace github.com/klauspost/compress => github.com/openshift-sustaining/compress v1.19.2-sec.1
