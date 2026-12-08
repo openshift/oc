@@ -2,7 +2,7 @@ module github.com/openshift/oc
 
 go 1.26.0
 
-replace github.com/openshift/library-go => github.com/dusk125/library-go v0.0.0-20261119174355-cd2fd35f6aa2
+replace github.com/openshift/library-go => github.com/dusk125/library-go v0.0.0-20261208150612-9c0d40d7d9aa
 
 require (
 	al.essio.dev/pkg/shellescape v1.6.0
@@ -40,9 +40,9 @@ require (
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/openshift-eng/openshift-tests-extension v0.0.0-20260812190735-a8b44e9f9fed
-	github.com/openshift/api v0.0.0-20261023091600-9809689a2448
+	github.com/openshift/api v0.0.0-20261109181719-0a8bc04b7618
 	github.com/openshift/build-machinery-go v0.0.0-20260902143904-520f675c892b
-	github.com/openshift/client-go v0.0.0-20261026144452-41e357d76bc8
+	github.com/openshift/client-go v0.0.0-20261109191322-505de3dc15d7
 	github.com/openshift/library-go v0.0.0-20261001144932-192662696fc7
 	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c
 	github.com/prometheus/client_golang v1.24.0
