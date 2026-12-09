@@ -122,7 +122,7 @@ func TestGetTokenFallsBackToAuthCodeWhenRefreshFails(t *testing.T) {
 		refreshErr:      fmt.Errorf("refresh token is invalid"),
 		authCodeIDToken: "auth-code-id-token",
 	}
-	o := &GetTokenOptions{authenticator: fake}
+	o := &GetTokenOptions{authenticator: fake, authenticationTimeout: time.Minute}
 
 	cache := &tokencache.Set{IDToken: "cached-id-token", RefreshToken: "cached-refresh-token"}
 	_, idToken, _, _, err := o.getToken(context.Background(), cache)
