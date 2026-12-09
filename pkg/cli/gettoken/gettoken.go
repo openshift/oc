@@ -2,13 +2,11 @@ package gettoken
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
-	gooidc "github.com/coreos/go-oidc/v3/oidc"
 	"github.com/pkg/browser"
 	"github.com/spf13/cobra"
 	"golang.org/x/oauth2"
@@ -181,8 +179,9 @@ func (o *GetTokenOptions) Run() error {
 	return nil
 }
 
-// getToken checks the id token in the passed cache object and it returns if it is not expired.
-// If the cached token is expired, it checks first the refresh token's existence.
+// getToken checks the id token in the passed cache object and it returns if it verifies
+// successfully. If the cached token fails verification for any reason, including expiration
+// or a signature-verification failure, it checks first the refresh token's existence.
 // If the refresh token is present, it tries to get the id token by using the refresh token
 // in a token refresh flow. If none of the above steps succeeds, it triggers a new auth code
 // token process.
@@ -201,10 +200,7 @@ func (o *GetTokenOptions) getToken(ctx context.Context, cache *tokencache.Set) (
 		if err == nil {
 			return true, cache.IDToken, cache.RefreshToken, expiry, nil
 		}
-		tokenExpiredError := &gooidc.TokenExpiredError{}
-		if !errors.As(err, &tokenExpiredError) {
-			return false, "", "", time.Time{}, err
-		}
+		klog.V(2).Infof("verifying cached id token failed: %v, we'll attempt to refresh the token", err)
 	}
 
 	if cache.RefreshToken != "" {
