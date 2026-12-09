@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	clocktesting "k8s.io/utils/clock/testing"
 	"k8s.io/utils/diff"
+	"k8s.io/utils/exec"
 
 	configv1 "github.com/openshift/api/config/v1"
 	imagev1 "github.com/openshift/api/image/v1"
@@ -695,6 +696,196 @@ func TestNewPod(t *testing.T) {
 			tPod := test.options.newPod(test.node, "image", test.hasMasters, test.affinity)
 			if !cmp.Equal(test.expectedPod, tPod) {
 				t.Errorf("Unexpected pod command was generated: \n%s\n", cmp.Diff(test.expectedPod, tPod))
+			}
+		})
+	}
+}
+
+// gatherTestPod builds a must-gather pod whose "gather" container is in the
+// given state, for exercising the gather completion/timeout helpers.
+func gatherTestPod(state corev1.ContainerState) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "must-gather-pod", Namespace: "openshift-must-gather"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: gatherContainerName, Image: "stuck-plugin:latest"}},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{Name: gatherContainerName, State: state}},
+		},
+	}
+}
+
+func TestIsGatherDone(t *testing.T) {
+	runningPod := gatherTestPod(corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+	succeededPod := gatherTestPod(corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}})
+	failedPod := gatherTestPod(corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}})
+	noStatusPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "must-gather-pod", Namespace: "openshift-must-gather"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: gatherContainerName}}},
+	}
+
+	tests := []struct {
+		name         string
+		existing     *corev1.Pod
+		pod          *corev1.Pod
+		expectedDone bool
+		expectErr    bool
+	}{
+		{
+			name:         "when the gather container is still running it should not be done",
+			existing:     runningPod,
+			pod:          runningPod,
+			expectedDone: false,
+		},
+		{
+			name:         "when the gather container terminated successfully it should be done without error",
+			existing:     succeededPod,
+			pod:          succeededPod,
+			expectedDone: true,
+		},
+		{
+			name:         "when the gather container terminated with a non-zero exit code it should be done with an error",
+			existing:     failedPod,
+			pod:          failedPod,
+			expectedDone: true,
+			expectErr:    true,
+		},
+		{
+			name:         "when the gather container has no status yet it should not be done",
+			existing:     noStatusPod,
+			pod:          noStatusPod,
+			expectedDone: false,
+		},
+		{
+			name:         "when the pod no longer exists it should be done with an error",
+			existing:     nil,
+			pod:          runningPod,
+			expectedDone: true,
+			expectErr:    true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var client *fake.Clientset
+			if tc.existing != nil {
+				client = fake.NewSimpleClientset(tc.existing)
+			} else {
+				client = fake.NewSimpleClientset()
+			}
+			o := &MustGatherOptions{Client: client}
+
+			done, err := o.isGatherDone(context.Background(), tc.pod)
+			if done != tc.expectedDone {
+				t.Errorf("expected done=%v, got %v", tc.expectedDone, done)
+			}
+			if tc.expectErr && err == nil {
+				t.Errorf("expected an error, got nil")
+			}
+			if !tc.expectErr && err != nil {
+				t.Errorf("expected no error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestWaitForGatherToComplete(t *testing.T) {
+	tests := []struct {
+		name      string
+		existing  *corev1.Pod
+		timeout   time.Duration
+		expectErr bool
+	}{
+		{
+			name:      "when the gather container has already terminated it should return without waiting",
+			existing:  gatherTestPod(corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}),
+			timeout:   time.Minute,
+			expectErr: false,
+		},
+		{
+			name:      "when the gather container stays running past the timeout it should return a deadline error",
+			existing:  gatherTestPod(corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}),
+			timeout:   50 * time.Millisecond,
+			expectErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o := &MustGatherOptions{
+				Client:  fake.NewSimpleClientset(tc.existing),
+				Timeout: tc.timeout,
+			}
+			err := o.waitForGatherToComplete(context.Background(), tc.existing)
+			if tc.expectErr && err == nil {
+				t.Errorf("expected an error, got nil")
+			}
+			if !tc.expectErr && err != nil {
+				t.Errorf("expected no error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestGatherTimedOut(t *testing.T) {
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tests := []struct {
+		name      string
+		parentCtx context.Context
+		gatherCtx context.Context
+		err       error
+		expected  bool
+	}{
+		{
+			name:      "when there is no error it should not be treated as a timeout",
+			parentCtx: context.Background(),
+			gatherCtx: context.Background(),
+			err:       nil,
+			expected:  false,
+		},
+		{
+			name:      "when the parent context was cancelled it should not be treated as a gather timeout",
+			parentCtx: expired,
+			gatherCtx: expired,
+			err:       context.DeadlineExceeded,
+			expected:  false,
+		},
+		{
+			name:      "when the error is a deadline exceeded and the parent is live it should be a gather timeout",
+			parentCtx: context.Background(),
+			gatherCtx: context.Background(),
+			err:       context.DeadlineExceeded,
+			expected:  true,
+		},
+		{
+			name:      "when the gather context expired and the parent is live it should be a gather timeout",
+			parentCtx: context.Background(),
+			gatherCtx: expired,
+			err:       fmt.Errorf("gather never finished: %w", context.DeadlineExceeded),
+			expected:  true,
+		},
+		{
+			name:      "when the gather failed for an unrelated reason it should not be a timeout",
+			parentCtx: context.Background(),
+			gatherCtx: context.Background(),
+			err:       fmt.Errorf("boom"),
+			expected:  false,
+		},
+		{
+			name:      "when the container terminated with an exit code as the deadline fired it should not be a timeout",
+			parentCtx: context.Background(),
+			gatherCtx: expired,
+			err:       &exec.CodeExitError{Err: fmt.Errorf("unexpectedly terminated"), Code: 1},
+			expected:  false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := gatherTimedOut(tc.parentCtx, tc.gatherCtx, tc.err); got != tc.expected {
+				t.Errorf("expected %v, got %v", tc.expected, got)
 			}
 		})
 	}
