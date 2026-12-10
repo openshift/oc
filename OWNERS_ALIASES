@@ -77,7 +77,6 @@ aliases:
   openshift-edge-approvers:
     - Neilhamza
     - agullon
-    - brandisher
     - copejon
     - dhensel-rh
     - eggfoobar
