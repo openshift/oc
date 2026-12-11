@@ -5,10 +5,16 @@ import (
 	"context"
 	"io"
 	"os"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/cli-runtime/pkg/printers"
 )
+
+// windowsIllegalFileNameChars are rejected by Windows in a file or directory name.
+// Kubernetes path-segment names may contain them; ':' is common in RBAC names
+// such as system:controller:ttl-controller.
+const windowsIllegalFileNameChars = `<>:"/\|?*`
 
 type fileWriterSource interface {
 	Stream(context.Context) (io.ReadCloser, error)
@@ -51,6 +57,7 @@ func (r *resourceWriterReadCloser) Close() error {
 type simpleFileWriter struct{}
 
 func (f *simpleFileWriter) Write(ctx context.Context, filepath string, src fileWriterSource) error {
+	filepath = sanitizeFilePath(filepath)
 	dest, err := os.OpenFile(filepath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0755)
 	if err != nil {
 		return err
@@ -88,4 +95,30 @@ func (f *MultiSourceFileWriter) WriteFromResource(ctx context.Context, filepath 
 
 func NewMultiSourceWriter(printer printers.ResourcePrinter) *MultiSourceFileWriter {
 	return &MultiSourceFileWriter{printer: printer}
+}
+
+// sanitizeFilePath returns filePath with a basename Windows can create.
+// Directory components are left unchanged, including a Windows drive prefix.
+func sanitizeFilePath(filePath string) string {
+	i := strings.LastIndexAny(filePath, `/\`)
+	if i < 0 {
+		return sanitizeFileName(filePath)
+	}
+	return filePath[:i+1] + sanitizeFileName(filePath[i+1:])
+}
+
+// sanitizeFileName replaces characters that are illegal in Windows file names.
+// The object YAML still contains the original metadata.name.
+func sanitizeFileName(name string) string {
+	sanitized := strings.Map(func(r rune) rune {
+		if r < 0x20 || strings.ContainsRune(windowsIllegalFileNameChars, r) {
+			return '_'
+		}
+		return r
+	}, name)
+	sanitized = strings.TrimRight(sanitized, " .")
+	if sanitized == "" {
+		return "_"
+	}
+	return sanitized
 }
