@@ -81,11 +81,23 @@ func (o *InspectOptions) gatherContainerAllLogs(ctx context.Context, destDir str
 }
 
 func filterContainerLogsErrors(err error) error {
+	return utilerrors.FilterOut(err, isPreviousContainerNotFound, isMissingContainerLogs)
+}
+
+func isPreviousContainerNotFound(err error) bool {
 	if strings.Contains(err.Error(), "previous terminated container") && strings.HasSuffix(err.Error(), "not found") {
 		klog.V(1).Infof("        Unable to gather previous container logs: %v\n", err)
-		return nil
+		return true
 	}
-	return err
+	return false
+}
+
+func isMissingContainerLogs(err error) bool {
+	if strings.Contains(err.Error(), "unable to retrieve container logs for") {
+		klog.V(1).Infof("        Unable to gather container logs: %v\n", err)
+		return true
+	}
+	return false
 }
 
 func rotatedLogFilename(pod *corev1.Pod) (string, error) {
