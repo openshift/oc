@@ -44,14 +44,23 @@ func getContextNicknameFromConfig(namespace, userName string, clientCfg *restcli
 
 // CreateConfig takes a clientCfg and builds a config (kubeconfig style) from it.
 func CreateConfig(namespace, userName string, clientCfg *restclient.Config) (*clientcmdapi.Config, error) {
+	return CreateConfigWithContext(namespace, userName, "", clientCfg)
+}
+
+// CreateConfigWithContext takes a clientCfg and an optional contextName and builds a config (kubeconfig style) from it.
+// If contextName is empty, a default context nickname is generated.
+func CreateConfigWithContext(namespace, userName, contextName string, clientCfg *restclient.Config) (*clientcmdapi.Config, error) {
 	clusterNick, err := getClusterNicknameFromConfig(clientCfg)
 	if err != nil {
 		return nil, err
 	}
 
-	contextNick, err := getContextNicknameFromConfig(namespace, userName, clientCfg)
-	if err != nil {
-		return nil, err
+	contextNick := contextName
+	if len(contextNick) == 0 {
+		contextNick, err = getContextNicknameFromConfig(namespace, userName, clientCfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 	userName = userName + "/" + clusterNick
 
@@ -114,6 +123,15 @@ func CreateConfig(namespace, userName string, clientCfg *restclient.Config) (*cl
 // it searches for a matching context before writing a new one.
 func MergeConfig(startingConfig, addition clientcmdapi.Config) (*clientcmdapi.Config, error) {
 	ret := startingConfig
+	if ret.Clusters == nil {
+		ret.Clusters = map[string]*clientcmdapi.Cluster{}
+	}
+	if ret.AuthInfos == nil {
+		ret.AuthInfos = map[string]*clientcmdapi.AuthInfo{}
+	}
+	if ret.Contexts == nil {
+		ret.Contexts = map[string]*clientcmdapi.Context{}
+	}
 
 	for requestedKey, value := range addition.Clusters {
 		ret.Clusters[requestedKey] = value
@@ -131,10 +149,21 @@ func MergeConfig(startingConfig, addition clientcmdapi.Config) (*clientcmdapi.Co
 		actualContext.Namespace = newContext.Namespace
 		actualContext.Extensions = newContext.Extensions
 
-		if existingName := findExistingContextName(startingConfig, *actualContext); len(existingName) > 0 {
-			// if this already exists, just move to the next, our job is done
-			requestedContextNamesToActualContextNames[requestedKey] = existingName
-			continue
+		defaultContextName := GetContextNickname(newContext.Namespace, newContext.Cluster, newContext.AuthInfo)
+		if requestedKey == defaultContextName {
+			if existingName := findExistingContextName(startingConfig, *actualContext); len(existingName) > 0 {
+				// if this already exists, just move to the next, our job is done
+				requestedContextNamesToActualContextNames[requestedKey] = existingName
+				continue
+			}
+		}
+		if existingContext, exists := startingConfig.Contexts[requestedKey]; exists {
+			existingCopy := existingContext.DeepCopy()
+			existingCopy.LocationOfOrigin = ""
+			if reflect.DeepEqual(*existingCopy, *actualContext) {
+				requestedContextNamesToActualContextNames[requestedKey] = requestedKey
+				continue
+			}
 		}
 
 		requestedContextNamesToActualContextNames[requestedKey] = requestedKey

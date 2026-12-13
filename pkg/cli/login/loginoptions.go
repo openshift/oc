@@ -67,6 +67,7 @@ type LoginOptions struct {
 	// flags and printing helpers
 	Username     string
 	Password     string
+	Context      string
 	Project      string
 	WebLogin     bool
 	CallbackPort int32
@@ -553,7 +554,7 @@ func (o *LoginOptions) SaveConfig() (bool, error) {
 		globalExistedBefore = false
 	}
 
-	newConfig, err := cliconfig.CreateConfig(o.Project, o.Username, o.Config)
+	newConfig, err := cliconfig.CreateConfigWithContext(o.Project, o.Username, o.Context, o.Config)
 	if err != nil {
 		return false, err
 	}
