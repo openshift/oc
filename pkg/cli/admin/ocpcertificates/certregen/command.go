@@ -26,7 +26,7 @@ var (
 
 	regenerateSignersExample = templates.Examples(`
 		# Regenerate the signing certificate contained in a particular secret
-		oc adm ocp-certificates regenerate-top-level -n openshift-kube-apiserver-operator secret/loadbalancer-serving-signer-key
+		oc adm ocp-certificates regenerate-top-level -n openshift-kube-apiserver-operator secret/loadbalancer-serving-signer
 	`)
 
 	regenerateLeafLong = templates.LongDesc(`
