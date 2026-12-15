@@ -7,17 +7,22 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"regexp"
 	"testing"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/google/go-cmp/cmp"
+	"github.com/spf13/cobra"
 
 	kapierrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	restclient "k8s.io/client-go/rest"
+	kclientcmd "k8s.io/client-go/tools/clientcmd"
 	kclientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	kcmdutil "k8s.io/kubectl/pkg/cmd/util"
 
 	userv1 "github.com/openshift/api/user/v1"
 	"github.com/openshift/library-go/pkg/oauth/oauthdiscovery"
@@ -648,6 +653,324 @@ func TestValidateAutoOpenBrowser(t *testing.T) {
 					t.Errorf("expected error '%s', but got no error", tc.expectedError)
 				} else if err.Error() != tc.expectedError {
 					t.Errorf("expected error '%s', but got: %v", tc.expectedError, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSaveConfigWithContext(t *testing.T) {
+	serverURL := "https://api.test.devcluster.openshift.com:6443"
+	clusterNick := "api-test-devcluster-openshift-com:6443"
+	userNick := "alice/" + clusterNick
+	defaultContextNick := "my-project/" + clusterNick + "/alice"
+
+	newCluster := func(origin string) *kclientcmdapi.Cluster {
+		c := kclientcmdapi.NewCluster()
+		c.Server = serverURL
+		c.LocationOfOrigin = origin
+		return c
+	}
+	newAuthInfo := func(token, origin string) *kclientcmdapi.AuthInfo {
+		a := kclientcmdapi.NewAuthInfo()
+		a.ImpersonateUserExtra = nil
+		a.Token = token
+		a.LocationOfOrigin = origin
+		return a
+	}
+	newContext := func(cluster, authInfo, namespace, origin string) *kclientcmdapi.Context {
+		ctx := kclientcmdapi.NewContext()
+		ctx.Cluster = cluster
+		ctx.AuthInfo = authInfo
+		ctx.Namespace = namespace
+		ctx.LocationOfOrigin = origin
+		return ctx
+	}
+
+	testCases := []struct {
+		name           string
+		initialConfig  func(kubeconfigPath string) *kclientcmdapi.Config
+		contextFlag    string
+		expectedConfig func(kubeconfigPath string) *kclientcmdapi.Config
+	}{
+		{
+			name:          "without context flag saves default generated context name",
+			initialConfig: nil,
+			contextFlag:   "",
+			expectedConfig: func(kubeconfigPath string) *kclientcmdapi.Config {
+				cfg := kclientcmdapi.NewConfig()
+				cfg.Clusters[clusterNick] = newCluster(kubeconfigPath)
+				cfg.AuthInfos[userNick] = newAuthInfo("new-token", kubeconfigPath)
+				cfg.Contexts[defaultContextNick] = newContext(clusterNick, userNick, "my-project", kubeconfigPath)
+				cfg.CurrentContext = defaultContextNick
+				return cfg
+			},
+		},
+		{
+			name:          "with context flag saves custom context name in new kubeconfig",
+			initialConfig: nil,
+			contextFlag:   "my-custom-context",
+			expectedConfig: func(kubeconfigPath string) *kclientcmdapi.Config {
+				cfg := kclientcmdapi.NewConfig()
+				cfg.Clusters[clusterNick] = newCluster(kubeconfigPath)
+				cfg.AuthInfos[userNick] = newAuthInfo("new-token", kubeconfigPath)
+				cfg.Contexts["my-custom-context"] = newContext(clusterNick, userNick, "my-project", kubeconfigPath)
+				cfg.CurrentContext = "my-custom-context"
+				return cfg
+			},
+		},
+		{
+			name: "with context flag creates custom context even when default context already exists",
+			initialConfig: func(kubeconfigPath string) *kclientcmdapi.Config {
+				cfg := kclientcmdapi.NewConfig()
+				cfg.Clusters[clusterNick] = newCluster("")
+				cfg.AuthInfos[userNick] = newAuthInfo("old-token", "")
+				cfg.Contexts[defaultContextNick] = newContext(clusterNick, userNick, "my-project", "")
+				cfg.CurrentContext = defaultContextNick
+				return cfg
+			},
+			contextFlag: "my-custom-context",
+			expectedConfig: func(kubeconfigPath string) *kclientcmdapi.Config {
+				cfg := kclientcmdapi.NewConfig()
+				cfg.Clusters[clusterNick] = newCluster(kubeconfigPath)
+				cfg.AuthInfos[userNick] = newAuthInfo("new-token", kubeconfigPath)
+				cfg.Contexts[defaultContextNick] = newContext(clusterNick, userNick, "my-project", kubeconfigPath)
+				cfg.Contexts["my-custom-context"] = newContext(clusterNick, userNick, "my-project", kubeconfigPath)
+				cfg.CurrentContext = "my-custom-context"
+				return cfg
+			},
+		},
+		{
+			name: "with context flag updates existing context of the same name",
+			initialConfig: func(kubeconfigPath string) *kclientcmdapi.Config {
+				cfg := kclientcmdapi.NewConfig()
+				cfg.Clusters[clusterNick] = newCluster("")
+				cfg.AuthInfos[userNick] = newAuthInfo("old-token", "")
+				cfg.Contexts["my-custom-context"] = newContext(clusterNick, userNick, "old-project", "")
+				cfg.CurrentContext = "my-custom-context"
+				return cfg
+			},
+			contextFlag: "my-custom-context",
+			expectedConfig: func(kubeconfigPath string) *kclientcmdapi.Config {
+				cfg := kclientcmdapi.NewConfig()
+				cfg.Clusters[clusterNick] = newCluster(kubeconfigPath)
+				cfg.AuthInfos[userNick] = newAuthInfo("new-token", kubeconfigPath)
+				cfg.Contexts["my-custom-context"] = newContext(clusterNick, userNick, "my-project", kubeconfigPath)
+				cfg.CurrentContext = "my-custom-context"
+				return cfg
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			kubeconfigPath := filepath.Join(t.TempDir(), "config")
+			startingConfig := kclientcmdapi.NewConfig()
+			if tc.initialConfig != nil {
+				if err := kclientcmd.WriteToFile(*tc.initialConfig(kubeconfigPath), kubeconfigPath); err != nil {
+					t.Fatalf("failed writing initial kubeconfig: %v", err)
+				}
+				loaded, err := kclientcmd.LoadFromFile(kubeconfigPath)
+				if err != nil {
+					t.Fatalf("failed loading initial kubeconfig: %v", err)
+				}
+				startingConfig = loaded
+			}
+
+			pathOptions := &kclientcmd.PathOptions{
+				GlobalFile: kubeconfigPath,
+				EnvVar:     "",
+				LoadingRules: &kclientcmd.ClientConfigLoadingRules{
+					ExplicitPath: kubeconfigPath,
+				},
+			}
+
+			options := &LoginOptions{
+				Server:             serverURL,
+				Username:           "alice",
+				Project:            "my-project",
+				Context:            tc.contextFlag,
+				StartingKubeConfig: startingConfig,
+				Config: &restclient.Config{
+					Host:        serverURL,
+					BearerToken: "new-token",
+				},
+				PathOptions: pathOptions,
+				IOStreams:   genericiooptions.NewTestIOStreamsDiscard(),
+			}
+
+			if _, err := options.SaveConfig(); err != nil {
+				t.Fatalf("SaveConfig returned unexpected error: %v", err)
+			}
+
+			actualConfig, err := kclientcmd.LoadFromFile(kubeconfigPath)
+			if err != nil {
+				t.Fatalf("failed loading saved kubeconfig: %v", err)
+			}
+
+			expected := tc.expectedConfig(kubeconfigPath)
+			if diff := cmp.Diff(expected, actualConfig); diff != "" {
+				t.Errorf("saved kubeconfig mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCompleteWithContext(t *testing.T) {
+	type completedFields struct {
+		Context          string
+		Server           string
+		DefaultNamespace string
+	}
+
+	existingConfig := func() *kclientcmdapi.Config {
+		cfg := kclientcmdapi.NewConfig()
+		cfg.Clusters["dev-cluster"] = &kclientcmdapi.Cluster{Server: "https://api.dev.example.com:6443"}
+		cfg.Clusters["prod-cluster"] = &kclientcmdapi.Cluster{Server: "https://api.prod.example.com:6443"}
+		cfg.AuthInfos["dev-user"] = &kclientcmdapi.AuthInfo{Token: "dev-token"}
+		cfg.AuthInfos["prod-user"] = &kclientcmdapi.AuthInfo{Token: "prod-token"}
+		cfg.Contexts["dev"] = &kclientcmdapi.Context{
+			Cluster:   "dev-cluster",
+			AuthInfo:  "dev-user",
+			Namespace: "dev-ns",
+		}
+		cfg.Contexts["prod"] = &kclientcmdapi.Context{
+			Cluster:   "prod-cluster",
+			AuthInfo:  "prod-user",
+			Namespace: "prod-ns",
+		}
+		cfg.CurrentContext = "dev"
+		return cfg
+	}
+
+	testCases := []struct {
+		name     string
+		cliArgs  []string
+		expected completedFields
+	}{
+		{
+			name:    "new context with server URL does not inherit unrelated current-context namespace",
+			cliArgs: []string{"login", "https://api.stage.example.com:6443", "--context=stage"},
+			expected: completedFields{
+				Context:          "stage",
+				Server:           "https://api.stage.example.com:6443",
+				DefaultNamespace: "",
+			},
+		},
+		{
+			name:    "existing context without server URL resolves server and namespace from that context",
+			cliArgs: []string{"login", "--context=prod"},
+			expected: completedFields{
+				Context:          "prod",
+				Server:           "https://api.prod.example.com:6443",
+				DefaultNamespace: "prod-ns",
+			},
+		},
+		{
+			name:    "new context with explicit namespace flag uses explicit namespace",
+			cliArgs: []string{"login", "https://api.stage.example.com:6443", "--context=stage", "-n", "custom-ns"},
+			expected: completedFields{
+				Context:          "stage",
+				Server:           "https://api.stage.example.com:6443",
+				DefaultNamespace: "custom-ns",
+			},
+		},
+		{
+			name:    "context flag passed before login subcommand is parsed",
+			cliArgs: []string{"--context=stage", "login", "https://api.stage.example.com:6443"},
+			expected: completedFields{
+				Context:          "stage",
+				Server:           "https://api.stage.example.com:6443",
+				DefaultNamespace: "",
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			kubeconfigPath := filepath.Join(t.TempDir(), "config")
+			if err := kclientcmd.WriteToFile(*existingConfig(), kubeconfigPath); err != nil {
+				t.Fatalf("failed writing kubeconfig: %v", err)
+			}
+
+			streams := genericiooptions.NewTestIOStreamsDiscard()
+			rootCmd := &cobra.Command{Use: "oc"}
+			configFlags := genericclioptions.NewConfigFlags(true)
+			configFlags.AddFlags(rootCmd.PersistentFlags())
+			f := kcmdutil.NewFactory(kcmdutil.NewMatchVersionFlags(configFlags))
+
+			opts := NewLoginOptions(streams)
+			loginCmd := NewCmdLogin(f, streams)
+			var captured completedFields
+			loginCmd.RunE = func(cmd *cobra.Command, args []string) error {
+				if err := opts.Complete(f, cmd, args); err != nil {
+					return err
+				}
+				captured = completedFields{
+					Context:          opts.Context,
+					Server:           opts.Server,
+					DefaultNamespace: opts.DefaultNamespace,
+				}
+				return nil
+			}
+			loginCmd.Run = nil
+			rootCmd.AddCommand(loginCmd)
+
+			fullArgs := append([]string{"--kubeconfig=" + kubeconfigPath}, tc.cliArgs...)
+			rootCmd.SetArgs(fullArgs)
+			if err := rootCmd.Execute(); err != nil {
+				t.Fatalf("Execute returned unexpected error: %v", err)
+			}
+
+			if diff := cmp.Diff(tc.expected, captured); diff != "" {
+				t.Errorf("completed fields mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestValidateContext(t *testing.T) {
+	testCases := []struct {
+		name          string
+		context       string
+		expectedError string
+	}{
+		{
+			name:          "valid: empty context omitted",
+			context:       "",
+			expectedError: "",
+		},
+		{
+			name:          "valid: custom context name",
+			context:       "my-prod-context",
+			expectedError: "",
+		},
+		{
+			name:          "invalid: whitespace-only context name",
+			context:       "   ",
+			expectedError: "--context cannot consist only of whitespace",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := NewCmdLogin(nil, genericiooptions.NewTestIOStreamsDiscard())
+			options := &LoginOptions{
+				Server:             "https://api.test.devcluster.openshift.com:6443",
+				Context:            tc.context,
+				StartingKubeConfig: &kclientcmdapi.Config{},
+			}
+
+			err := options.Validate(cmd, "", []string{})
+			if tc.expectedError == "" {
+				if err != nil {
+					t.Errorf("expected no error, but got: %v", err)
+				}
+			} else {
+				if err == nil {
+					t.Errorf("expected error %q, but got nil", tc.expectedError)
+				} else if err.Error() != tc.expectedError {
+					t.Errorf("expected error %q, but got %q", tc.expectedError, err.Error())
 				}
 			}
 		})

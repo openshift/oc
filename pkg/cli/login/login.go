@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -16,6 +17,7 @@ import (
 	kclientcmd "k8s.io/client-go/tools/clientcmd"
 	kclientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	kcmdutil "k8s.io/kubectl/pkg/cmd/util"
+	"k8s.io/kubectl/pkg/util/completion"
 	"k8s.io/kubectl/pkg/util/templates"
 )
 
@@ -43,6 +45,9 @@ var (
 
 		# Log in to the given server with the given credentials (will not prompt interactively)
 		oc login localhost:8443 --username=myuser --password=mypass
+
+		# Log in to the given server and save the context with a specific name in kubeconfig
+		oc login localhost:8443 --context=my-context
 
 		# Log in to the given server through a browser
 		oc login localhost:8443 --web --callback-port 8280
@@ -91,6 +96,12 @@ func NewCmdLogin(f kcmdutil.Factory, streams genericiooptions.IOStreams) *cobra.
 	// Login is the only command that can negotiate a session token against the auth server using basic auth
 	cmds.Flags().StringVarP(&o.Username, "username", "u", o.Username, "Username for server")
 	cmds.Flags().StringVarP(&o.Password, "password", "p", o.Password, "Password for server")
+	cmds.Flags().StringVar(&o.Context, "context", o.Context, "The name of the kubeconfig context to use")
+	kcmdutil.CheckErr(cmds.RegisterFlagCompletionFunc(
+		"context",
+		func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			return completion.ListContextsInConfig(toComplete), cobra.ShellCompDirectiveNoFileComp
+		}))
 
 	cmds.Flags().BoolVarP(&o.WebLogin, "web", "w", o.WebLogin, "Login with web browser. Starts a local HTTP callback server to perform the OAuth2 Authorization Code Grant flow. Use with caution on multi-user systems, as the server's port will be open to all users.")
 	cmds.Flags().Int32VarP(&o.CallbackPort, "callback-port", "c", o.CallbackPort, "Port for the callback server when using --web. Defaults to a random open port")
@@ -128,6 +139,10 @@ func (o *LoginOptions) Complete(f kcmdutil.Factory, cmd *cobra.Command, args []s
 		o.OIDCAutoOpenBrowser = true
 	}
 
+	if len(o.Context) == 0 && cmd.Flags().Lookup("context") != nil {
+		o.Context = kcmdutil.GetFlagString(cmd, "context")
+	}
+
 	parsedDefaultClusterURL, err := url.Parse(defaultClusterURL)
 	if err != nil {
 		return err
@@ -147,7 +162,13 @@ func (o *LoginOptions) Complete(f kcmdutil.Factory, cmd *cobra.Command, args []s
 		o.Server = addr.String()
 
 	} else if len(o.Server) == 0 {
-		if defaultContext, defaultContextExists := o.StartingKubeConfig.Contexts[o.StartingKubeConfig.CurrentContext]; defaultContextExists {
+		contextName := o.StartingKubeConfig.CurrentContext
+		if len(o.Context) > 0 {
+			if _, exists := o.StartingKubeConfig.Contexts[o.Context]; exists {
+				contextName = o.Context
+			}
+		}
+		if defaultContext, defaultContextExists := o.StartingKubeConfig.Contexts[contextName]; defaultContextExists {
 			if cluster, exists := o.StartingKubeConfig.Clusters[defaultContext.Cluster]; exists {
 				o.Server = cluster.Server
 			}
@@ -161,7 +182,16 @@ func (o *LoginOptions) Complete(f kcmdutil.Factory, cmd *cobra.Command, args []s
 	o.InsecureTLS = kcmdutil.GetFlagBool(cmd, "insecure-skip-tls-verify")
 	o.Token = kcmdutil.GetFlagString(cmd, "token")
 
-	o.DefaultNamespace, _, _ = f.ToRawKubeConfigLoader().Namespace()
+	defaultNamespace, namespaceOverridden, _ := f.ToRawKubeConfigLoader().Namespace()
+	if namespaceOverridden || len(o.Context) == 0 {
+		o.DefaultNamespace = defaultNamespace
+	} else if existingContext, exists := o.StartingKubeConfig.Contexts[o.Context]; exists {
+		if len(existingContext.Namespace) > 0 {
+			o.DefaultNamespace = existingContext.Namespace
+		} else {
+			o.DefaultNamespace = "default"
+		}
+	}
 
 	o.PathOptions = kclientcmd.NewDefaultPathOptions()
 	// we need to set explicit path if one was specified, since NewDefaultPathOptions doesn't do it for us
@@ -229,6 +259,10 @@ func (o LoginOptions) Validate(cmd *cobra.Command, serverFlag string, args []str
 
 	if cmd.Flags().Changed("auto-open-browser") && !o.WebLogin && o.OIDCExecPluginType == "" {
 		return errors.New("--auto-open-browser can only be specified along with --web or --exec-plugin")
+	}
+
+	if len(o.Context) > 0 && len(strings.TrimSpace(o.Context)) == 0 {
+		return errors.New("--context cannot consist only of whitespace")
 	}
 
 	return nil

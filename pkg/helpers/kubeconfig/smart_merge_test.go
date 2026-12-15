@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	restclient "k8s.io/client-go/rest"
 	clientcmd "k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
@@ -94,5 +95,143 @@ func TestLoginDoesNotCopySecondaryFileContextsToDefaultFile(t *testing.T) {
 	}
 	if _, ok := result.Contexts["my-project/new-cluster-example-com:6443/alice"]; !ok {
 		t.Error("primary config must contain the new login context")
+	}
+}
+
+func TestCreateAndMergeConfigWithContext(t *testing.T) {
+	clientCfg := &restclient.Config{
+		Host:        "https://api.example.com:6443",
+		BearerToken: "test-token",
+	}
+	clusterNick := "api-example-com:6443"
+	userNick := "alice/" + clusterNick
+	defaultCtxNick := "my-project/" + clusterNick + "/alice"
+
+	newExpectedCluster := func() *clientcmdapi.Cluster {
+		c := clientcmdapi.NewCluster()
+		c.Server = "https://api.example.com:6443"
+		return c
+	}
+	newExpectedAuthInfo := func(token string) *clientcmdapi.AuthInfo {
+		a := clientcmdapi.NewAuthInfo()
+		a.Token = token
+		return a
+	}
+	newExpectedContext := func(cluster, authInfo, namespace string) *clientcmdapi.Context {
+		ctx := clientcmdapi.NewContext()
+		ctx.Cluster = cluster
+		ctx.AuthInfo = authInfo
+		ctx.Namespace = namespace
+		return ctx
+	}
+
+	testCases := []struct {
+		name           string
+		startingConfig func() clientcmdapi.Config
+		namespace      string
+		username       string
+		contextName    string
+		expectedConfig func() *clientcmdapi.Config
+	}{
+		{
+			name: "empty context uses generated default nickname",
+			startingConfig: func() clientcmdapi.Config {
+				return *clientcmdapi.NewConfig()
+			},
+			namespace:   "my-project",
+			username:    "alice",
+			contextName: "",
+			expectedConfig: func() *clientcmdapi.Config {
+				cfg := clientcmdapi.NewConfig()
+				cfg.Clusters[clusterNick] = newExpectedCluster()
+				cfg.AuthInfos[userNick] = newExpectedAuthInfo("test-token")
+				cfg.Contexts[defaultCtxNick] = newExpectedContext(clusterNick, userNick, "my-project")
+				cfg.CurrentContext = defaultCtxNick
+				return cfg
+			},
+		},
+		{
+			name: "explicit context sets custom context name and current-context",
+			startingConfig: func() clientcmdapi.Config {
+				return *clientcmdapi.NewConfig()
+			},
+			namespace:   "my-project",
+			username:    "alice",
+			contextName: "prod-ctx",
+			expectedConfig: func() *clientcmdapi.Config {
+				cfg := clientcmdapi.NewConfig()
+				cfg.Clusters[clusterNick] = newExpectedCluster()
+				cfg.AuthInfos[userNick] = newExpectedAuthInfo("test-token")
+				cfg.Contexts["prod-ctx"] = newExpectedContext(clusterNick, userNick, "my-project")
+				cfg.CurrentContext = "prod-ctx"
+				return cfg
+			},
+		},
+		{
+			name: "explicit context creates named context even when identical default context exists",
+			startingConfig: func() clientcmdapi.Config {
+				cfg := clientcmdapi.NewConfig()
+				cfg.Clusters[clusterNick] = newExpectedCluster()
+				cfg.AuthInfos[userNick] = newExpectedAuthInfo("old-token")
+				cfg.Contexts[defaultCtxNick] = newExpectedContext(clusterNick, userNick, "my-project")
+				cfg.CurrentContext = defaultCtxNick
+				return *cfg
+			},
+			namespace:   "my-project",
+			username:    "alice",
+			contextName: "prod-ctx",
+			expectedConfig: func() *clientcmdapi.Config {
+				cfg := clientcmdapi.NewConfig()
+				cfg.Clusters[clusterNick] = newExpectedCluster()
+				cfg.AuthInfos[userNick] = newExpectedAuthInfo("test-token")
+				cfg.Contexts[defaultCtxNick] = newExpectedContext(clusterNick, userNick, "my-project")
+				cfg.Contexts["prod-ctx"] = newExpectedContext(clusterNick, userNick, "my-project")
+				cfg.CurrentContext = "prod-ctx"
+				return cfg
+			},
+		},
+		{
+			name: "explicit context updates existing context with same name",
+			startingConfig: func() clientcmdapi.Config {
+				cfg := clientcmdapi.NewConfig()
+				cfg.Clusters["old-cluster:6443"] = newExpectedCluster()
+				cfg.AuthInfos["bob/old-cluster:6443"] = newExpectedAuthInfo("bob-token")
+				cfg.Contexts["prod-ctx"] = newExpectedContext("old-cluster:6443", "bob/old-cluster:6443", "old-project")
+				cfg.CurrentContext = "prod-ctx"
+				return *cfg
+			},
+			namespace:   "my-project",
+			username:    "alice",
+			contextName: "prod-ctx",
+			expectedConfig: func() *clientcmdapi.Config {
+				cfg := clientcmdapi.NewConfig()
+				cfg.Clusters["old-cluster:6443"] = newExpectedCluster()
+				cfg.Clusters[clusterNick] = newExpectedCluster()
+				cfg.AuthInfos["bob/old-cluster:6443"] = newExpectedAuthInfo("bob-token")
+				cfg.AuthInfos[userNick] = newExpectedAuthInfo("test-token")
+				cfg.Contexts["prod-ctx"] = newExpectedContext(clusterNick, userNick, "my-project")
+				cfg.CurrentContext = "prod-ctx"
+				return cfg
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			created, err := CreateConfigWithContext(tc.namespace, tc.username, tc.contextName, clientCfg)
+			if err != nil {
+				t.Fatalf("CreateConfigWithContext returned unexpected error: %v", err)
+			}
+
+			merged, err := MergeConfig(tc.startingConfig(), *created)
+			if err != nil {
+				t.Fatalf("MergeConfig returned unexpected error: %v", err)
+			}
+
+			expected := tc.expectedConfig()
+			if diff := cmp.Diff(expected, merged); diff != "" {
+				t.Errorf("merged config mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
