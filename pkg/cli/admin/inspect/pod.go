@@ -13,6 +13,7 @@ import (
 	"golang.org/x/net/html"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/klog/v2"
 )
@@ -66,26 +67,18 @@ func (o *InspectOptions) gatherContainerAllLogs(ctx context.Context, destDir str
 
 	errs := []error{}
 	if err := o.gatherContainerLogs(ctx, path.Join(destDir, "/logs"), pod, container); err != nil {
-		errs = append(errs, filterContainerLogsErrors(err))
+		errs = append(errs, err)
 	}
 
 	if o.rotatedPodLogs {
 		if err := o.gatherContainerRotatedLogFiles(ctx, path.Join(destDir, "/logs/rotated"), pod, container); err != nil {
-			errs = append(errs, filterContainerLogsErrors(err))
+			errs = append(errs, err)
 		}
 	}
 	if len(errs) > 0 {
 		return utilerrors.NewAggregate(errs)
 	}
 	return nil
-}
-
-func filterContainerLogsErrors(err error) error {
-	if strings.Contains(err.Error(), "previous terminated container") && strings.HasSuffix(err.Error(), "not found") {
-		klog.V(1).Infof("        Unable to gather previous container logs: %v\n", err)
-		return nil
-	}
-	return err
 }
 
 func rotatedLogFilename(pod *corev1.Pod) (string, error) {
@@ -258,6 +251,15 @@ func (o *InspectOptions) gatherContainerLogs(ctx context.Context, destDir string
 		logsReq := o.kubeClient.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, logOptions)
 		filename := "previous.log"
 		if err := o.fileWriter.WriteFromSource(ctx, path.Join(destDir, "/"+filename), logsReq); err != nil {
+			// Previous container logs are best effort: the pod status may have no previous
+			// terminated container, or the container may already be gone from the runtime.
+			// The kubelet answers 400 in those cases. The kubelet does not distinguish this
+			// from a runtime failure, so only tolerate it here.
+			if apierrors.IsBadRequest(err) {
+				klog.V(1).Infof("        Unable to gather previous container logs for %s/%s/%s: %v\n",
+					pod.Namespace, pod.Name, container.Name, err)
+				return
+			}
 			innerErrs = append(innerErrs, err)
 
 			// if we had an error, we will try again with an insecure backendproxy flag set
