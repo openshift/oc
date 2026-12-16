@@ -42,8 +42,9 @@ func NewVerify(_ kcmdutil.Factory, streams genericiooptions.IOStreams) *cobra.Co
 
 			Use --to when every payload image was copied into one repository, which is the layout
 			produced by 'oc adm release mirror --to'. Use --mapping when each upstream repository
-			was copied to its own mirror repository. Use --idms-file to follow an
-			ImageDigestMirrorSet instead of rewriting the pull specs.
+			was copied to its own mirror repository. A repository omitted from --mapping is
+			reported missing unless --to, --idms-file, or --icsp-file provides its location.
+			Use --idms-file to follow an ImageDigestMirrorSet instead of rewriting the pull specs.
 		`),
 		Example: templates.Examples(`
 			# Check a release that was mirrored into one repository
@@ -105,6 +106,7 @@ type verifyProbe struct {
 	digest    string
 	ref       imagesource.TypedImageReference
 	rewritten bool
+	located   bool
 }
 
 type verifyResult struct {
@@ -172,14 +174,15 @@ func (o *VerifyOptions) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-
-	base, err := o.SecurityOptions.Context()
-	if err != nil {
-		return err
+	pending, results := applyUnmappedMappingFailures(probes, o.mappingOnly())
+	if len(pending) > 0 {
+		base, err := o.SecurityOptions.Context()
+		if err != nil {
+			return err
+		}
+		direct, mirrored := verifyRegistryContexts(base, o.IDMSFile, o.ICSPFile)
+		results = append(results, probeReleaseImages(ctx, pending, direct, mirrored, o.SecurityOptions.Insecure, o.ParallelOptions.MaxPerRegistry)...)
 	}
-	direct, mirrored := verifyRegistryContexts(base, o.IDMSFile, o.ICSPFile)
-
-	results := probeReleaseImages(ctx, probes, direct, mirrored, o.SecurityOptions.Insecure, o.ParallelOptions.MaxPerRegistry)
 	missing, lines := formatVerifyResults(results, verifyDestination(o.To, o.mappings))
 	for _, line := range lines {
 		fmt.Fprintln(o.Out, line)
@@ -204,7 +207,7 @@ func planVerifyProbes(is *imageapi.ImageStream, to string, mappings []repository
 		if err != nil {
 			return nil, fmt.Errorf("component %s: %v", tag.Name, err)
 		}
-		rewritten, err := rewriteReleaseImage(src, to, mappings)
+		rewritten, located, err := rewriteReleaseImage(src, to, mappings)
 		if err != nil {
 			return nil, fmt.Errorf("component %s: %v", tag.Name, err)
 		}
@@ -223,6 +226,7 @@ func planVerifyProbes(is *imageapi.ImageStream, to string, mappings []repository
 			digest:    src.ID,
 			ref:       parsed,
 			rewritten: rewritten.Exact() != src.Exact(),
+			located:   located,
 		})
 	}
 	if len(probes) == 0 {
@@ -231,18 +235,48 @@ func planVerifyProbes(is *imageapi.ImageStream, to string, mappings []repository
 	return probes, nil
 }
 
-func rewriteReleaseImage(src imagereference.DockerImageReference, to string, mappings []repositoryMapping) (imagereference.DockerImageReference, error) {
+func rewriteReleaseImage(src imagereference.DockerImageReference, to string, mappings []repositoryMapping) (imagereference.DockerImageReference, bool, error) {
 	if src.ID == "" {
-		return src, fmt.Errorf("pull spec %s is not digest-pinned", src.Exact())
+		return src, false, fmt.Errorf("pull spec %s is not digest-pinned", src.Exact())
 	}
 	sourceRepo := repositoryPath(src)
 	if dest, ok := matchRepositoryMapping(sourceRepo, mappings); ok {
-		return referenceWithDigest(dest, src.ID)
+		ref, err := referenceWithDigest(dest, src.ID)
+		return ref, true, err
 	}
 	if to != "" {
-		return referenceWithDigest(strings.TrimRight(to, "/"), src.ID)
+		ref, err := referenceWithDigest(strings.TrimRight(to, "/"), src.ID)
+		return ref, true, err
 	}
-	return src, nil
+	// Leave the upstream reference for an IDMS or ICSP file to resolve.
+	// Mapping-only mode must not read this reference and call it a mirror hit.
+	return src, false, nil
+}
+
+// mappingOnly reports whether --mapping is the only mirror location.
+// --to, --idms-file, and --icsp-file can still place a repository the mapping missed.
+func (o *VerifyOptions) mappingOnly() bool {
+	return len(o.mappings) > 0 && o.To == "" && o.IDMSFile == "" && o.ICSPFile == ""
+}
+
+func applyUnmappedMappingFailures(probes []verifyProbe, mappingOnly bool) ([]verifyProbe, []verifyResult) {
+	pending := make([]verifyProbe, 0, len(probes))
+	var failed []verifyResult
+	for _, probe := range probes {
+		if err := unmappedRepositoryError(probe, mappingOnly); err != nil {
+			failed = append(failed, verifyResult{verifyProbe: probe, err: err})
+			continue
+		}
+		pending = append(pending, probe)
+	}
+	return pending, failed
+}
+
+func unmappedRepositoryError(probe verifyProbe, mappingOnly bool) error {
+	if !mappingOnly || probe.located {
+		return nil
+	}
+	return fmt.Errorf("no mapping for repository %s", repositoryPath(probe.ref.Ref))
 }
 
 func repositoryPath(ref imagereference.DockerImageReference) string {

@@ -23,9 +23,12 @@ func TestRewriteReleaseImageFlatMirror(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := rewriteReleaseImage(src, "registry.example.com/ocp4/openshift4", nil)
+	got, located, err := rewriteReleaseImage(src, "registry.example.com/ocp4/openshift4", nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !located {
+		t.Fatal("expected --to to locate the image")
 	}
 	want := "registry.example.com/ocp4/openshift4@" + testDigestA
 	if got.Exact() != want {
@@ -42,9 +45,12 @@ func TestRewriteReleaseImageMappingWins(t *testing.T) {
 		Source: "quay.io/openshift-release-dev/ocp-v4.0-art-dev",
 		Dest:   "registry.example.com/openshift/art",
 	}}
-	got, err := rewriteReleaseImage(src, "registry.example.com/ocp4/openshift4", mappings)
+	got, located, err := rewriteReleaseImage(src, "registry.example.com/ocp4/openshift4", mappings)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !located {
+		t.Fatal("expected the mapping to locate the image")
 	}
 	want := "registry.example.com/openshift/art@" + testDigestA
 	if got.Exact() != want {
@@ -61,9 +67,12 @@ func TestRewriteReleaseImageLongestMapping(t *testing.T) {
 		{Source: "quay.io/openshift-release-dev", Dest: "registry.example.com/short"},
 		{Source: "quay.io/openshift-release-dev/ocp-v4.0-art-dev", Dest: "registry.example.com/long"},
 	}
-	got, err := rewriteReleaseImage(src, "", mappings)
+	got, located, err := rewriteReleaseImage(src, "", mappings)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !located {
+		t.Fatal("expected the longest mapping to locate the image")
 	}
 	if got.Exact() != "registry.example.com/long@"+testDigestA {
 		t.Fatalf("got %s", got.Exact())
@@ -75,7 +84,7 @@ func TestRewriteReleaseImageRejectsTag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = rewriteReleaseImage(src, "registry.example.com/ocp4/openshift4", nil)
+	_, _, err = rewriteReleaseImage(src, "registry.example.com/ocp4/openshift4", nil)
 	if err == nil {
 		t.Fatal("expected an error for a tag pull spec")
 	}
@@ -101,8 +110,91 @@ func TestPlanVerifyProbesDedupesDigest(t *testing.T) {
 	if probes[0].label != "cluster-version-operator, same-bits" {
 		t.Fatalf("label %q", probes[0].label)
 	}
-	if !probes[0].rewritten {
+	if !probes[0].rewritten || !probes[0].located {
 		t.Fatal("expected the flat mirror to rewrite the pull spec")
+	}
+}
+
+func TestMappingOnlyUnmappedRepositoryIsMissing(t *testing.T) {
+	is := &imageapi.ImageStream{
+		Spec: imageapi.ImageStreamSpec{
+			Tags: []imageapi.TagReference{
+				dockerTag("mapped", "quay.io/a/image@"+testDigestA),
+				dockerTag("other", "quay.io/b/image@"+testDigestB),
+			},
+		},
+	}
+	mappings := []repositoryMapping{{
+		Source: "quay.io/a",
+		Dest:   "mirror.example.com/a",
+	}}
+	probes, err := planVerifyProbes(is, "", mappings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, failed := applyUnmappedMappingFailures(probes, true)
+	if len(pending) != 1 || pending[0].label != "mapped" || !pending[0].located {
+		t.Fatalf("pending %+v", pending)
+	}
+	if pending[0].ref.Ref.Exact() != "mirror.example.com/a@"+testDigestA {
+		t.Fatalf("mapped ref %s", pending[0].ref.Ref.Exact())
+	}
+	if len(failed) != 1 || failed[0].err == nil || failed[0].label != "other" {
+		t.Fatalf("failed %+v", failed)
+	}
+	if failed[0].err.Error() != "no mapping for repository quay.io/b/image" {
+		t.Fatalf("error %v", failed[0].err)
+	}
+	results := append(failed, verifyResult{verifyProbe: pending[0]})
+	missing, lines := formatVerifyResults(results, "")
+	if missing != 1 {
+		t.Fatalf("missing %d", missing)
+	}
+	if lines[0] != "PASS  mapped  "+testDigestA {
+		t.Fatalf("line %q", lines[0])
+	}
+	if lines[1] != "FAIL  other  "+testDigestB+"  no mapping for repository quay.io/b/image" {
+		t.Fatalf("line %q", lines[1])
+	}
+	if lines[2] != "1 present, 1 missing." {
+		t.Fatalf("summary %q", lines[2])
+	}
+
+	// --to gives the unmapped repository a mirror location.
+	withTo, err := planVerifyProbes(is, "registry.example.com/ocp4/openshift4", mappings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, failed = applyUnmappedMappingFailures(withTo, false)
+	if len(failed) != 0 || len(pending) != 2 {
+		t.Fatalf("pending %d failed %d", len(pending), len(failed))
+	}
+	for _, probe := range pending {
+		if !probe.located {
+			t.Fatalf("%s was not located", probe.label)
+		}
+	}
+
+	// An IDMS or ICSP file may still resolve a repository the mapping missed.
+	pending, failed = applyUnmappedMappingFailures(probes, false)
+	if len(failed) != 0 || len(pending) != 2 {
+		t.Fatalf("mirror-file mode pending %d failed %d", len(pending), len(failed))
+	}
+}
+
+func TestMappingOnlyMode(t *testing.T) {
+	mappings := []repositoryMapping{{Source: "quay.io/a", Dest: "mirror.example.com/a"}}
+	if !(&VerifyOptions{mappings: mappings}).mappingOnly() {
+		t.Fatal("expected mapping-only mode")
+	}
+	if (&VerifyOptions{To: "mirror.example.com/ocp", mappings: mappings}).mappingOnly() {
+		t.Fatal("expected --to to leave mapping-only mode")
+	}
+	if (&VerifyOptions{IDMSFile: "idms.yaml", mappings: mappings}).mappingOnly() {
+		t.Fatal("expected --idms-file to leave mapping-only mode")
+	}
+	if (&VerifyOptions{ICSPFile: "icsp.yaml", mappings: mappings}).mappingOnly() {
+		t.Fatal("expected --icsp-file to leave mapping-only mode")
 	}
 }
 
