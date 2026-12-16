@@ -110,8 +110,114 @@ func TestPlanVerifyProbesDedupesDigest(t *testing.T) {
 	if probes[0].label != "cluster-version-operator, same-bits" {
 		t.Fatalf("label %q", probes[0].label)
 	}
-	if !probes[0].rewritten || !probes[0].located {
-		t.Fatal("expected the flat mirror to rewrite the pull spec")
+	if !probes[0].located {
+		t.Fatal("expected the flat mirror to name the repository")
+	}
+}
+
+func TestPlanVerifyProbesKeepsMappingEligibility(t *testing.T) {
+	mappings := []repositoryMapping{{
+		Source: "quay.io/a",
+		Dest:   "mirror.example.com/a",
+	}}
+	orders := [][]string{
+		{"mirror.example.com/a@" + testDigestA, "quay.io/a/image@" + testDigestA},
+		{"quay.io/a/image@" + testDigestA, "mirror.example.com/a@" + testDigestA},
+	}
+	for _, order := range orders {
+		is := &imageapi.ImageStream{Spec: imageapi.ImageStreamSpec{Tags: []imageapi.TagReference{
+			dockerTag("first", order[0]),
+			dockerTag("second", order[1]),
+		}}}
+		probes, err := planVerifyProbes(is, "", mappings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(probes) != 2 {
+			t.Fatalf("order %v: got %d probes", order, len(probes))
+		}
+		pending, failed := applyUnmappedMappingFailures(probes, true)
+		if len(pending) != 1 || len(failed) != 1 {
+			t.Fatalf("order %v: pending %d failed %d", order, len(pending), len(failed))
+		}
+		if !pending[0].located {
+			t.Fatalf("order %v: mapped probe %+v", order, pending[0])
+		}
+		if pending[0].ref.Ref.Exact() != "mirror.example.com/a@"+testDigestA {
+			t.Fatalf("order %v: dest %s", order, pending[0].ref.Ref.Exact())
+		}
+		if failed[0].located {
+			t.Fatalf("order %v: unmapped probe %+v", order, failed[0])
+		}
+		if failed[0].err.Error() != "no mapping for repository mirror.example.com/a" {
+			t.Fatalf("order %v: %v", order, failed[0].err)
+		}
+		// A mirror file may resolve the repository the mapping did not name.
+		pending, failed = applyUnmappedMappingFailures(probes, false)
+		if len(pending) != 2 || len(failed) != 0 {
+			t.Fatalf("order %v: mirror-file pending %d failed %d", order, len(pending), len(failed))
+		}
+	}
+}
+
+func TestPlanVerifyProbesMergesEquivalentReads(t *testing.T) {
+	mappings := []repositoryMapping{{
+		Source: "quay.io/a",
+		Dest:   "mirror.example.com/a",
+	}}
+	mapped := &imageapi.ImageStream{Spec: imageapi.ImageStreamSpec{Tags: []imageapi.TagReference{
+		dockerTag("one", "quay.io/a/one@"+testDigestA),
+		dockerTag("two", "quay.io/a/two@"+testDigestA),
+	}}}
+	probes, err := planVerifyProbes(mapped, "", mappings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(probes) != 1 || probes[0].label != "one, two" || !probes[0].located {
+		t.Fatalf("mapped probes %+v", probes)
+	}
+
+	unmapped := &imageapi.ImageStream{Spec: imageapi.ImageStreamSpec{Tags: []imageapi.TagReference{
+		dockerTag("one", "quay.io/b/image@"+testDigestA),
+		dockerTag("two", "quay.io/b/image@"+testDigestA),
+	}}}
+	probes, err = planVerifyProbes(unmapped, "", mappings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(probes) != 1 || probes[0].label != "one, two" || probes[0].located {
+		t.Fatalf("unmapped probes %+v", probes)
+	}
+	_, failed := applyUnmappedMappingFailures(probes, true)
+	if len(failed) != 1 {
+		t.Fatalf("failed %+v", failed)
+	}
+}
+
+func TestPlanVerifyProbesMergesAlreadyMirroredDestination(t *testing.T) {
+	orders := [][]string{
+		{"already", "other"},
+		{"other", "already"},
+	}
+	specs := map[string]string{
+		"already": "registry.example.com/ocp4/openshift4@" + testDigestA,
+		"other":   "quay.io/foo/image@" + testDigestA,
+	}
+	for _, order := range orders {
+		is := &imageapi.ImageStream{Spec: imageapi.ImageStreamSpec{Tags: []imageapi.TagReference{
+			dockerTag(order[0], specs[order[0]]),
+			dockerTag(order[1], specs[order[1]]),
+		}}}
+		probes, err := planVerifyProbes(is, "registry.example.com/ocp4/openshift4", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(probes) != 1 || probes[0].label != order[0]+", "+order[1] || !probes[0].located {
+			t.Fatalf("order %v: %+v", order, probes)
+		}
+		if probes[0].ref.Ref.Exact() != "registry.example.com/ocp4/openshift4@"+testDigestA {
+			t.Fatalf("order %v: dest %s", order, probes[0].ref.Ref.Exact())
+		}
 	}
 }
 

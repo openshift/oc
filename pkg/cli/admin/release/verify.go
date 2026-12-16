@@ -67,7 +67,11 @@ func NewVerify(_ kcmdutil.Factory, streams genericiooptions.IOStreams) *cobra.Co
 	flags.StringVar(&o.To, "to", o.To, "Repository that holds every payload image by digest. The digest from the release is kept.")
 	flags.StringVar(&o.MappingFile, "mapping", o.MappingFile, "File of source=dest repository lines. A match is used instead of --to.")
 	flags.StringVar(&o.ICSPFile, "icsp-file", o.ICSPFile, "Path to an ImageContentSourcePolicy file. If set, data from this file will be used to find alternative locations for images.")
-	flags.MarkDeprecated("icsp-file", "support for it will be removed in a future release. Use --idms-file instead.")
+	// The flag was registered immediately above. MarkDeprecated fails only when
+	// that name is unknown, which is a programming error in this constructor.
+	if err := flags.MarkDeprecated("icsp-file", "support for it will be removed in a future release. Use --idms-file instead."); err != nil {
+		panic(err)
+	}
 	flags.StringVar(&o.IDMSFile, "idms-file", o.IDMSFile, "Path to an ImageDigestMirrorSet file. If set, data from this file will be used to find alternative locations for images. Mirrors will be tried first.")
 	return cmd
 }
@@ -102,11 +106,20 @@ type repositoryMapping struct {
 }
 
 type verifyProbe struct {
-	label     string
-	digest    string
-	ref       imagesource.TypedImageReference
-	rewritten bool
-	located   bool
+	label   string
+	digest  string
+	ref     imagesource.TypedImageReference
+	located bool
+}
+
+// verifyProbeIdentity is the deduplication key for one mirror read.
+// ref is the repository and digest that will be requested.
+// located reports whether a mapping or --to named that repository.
+// That choice also selects the client: a located reference is read directly,
+// and an unlocated reference is resolved through IDMS or ICSP.
+type verifyProbeIdentity struct {
+	ref     string
+	located bool
 }
 
 type verifyResult struct {
@@ -114,7 +127,7 @@ type verifyResult struct {
 	err error
 }
 
-func (o *VerifyOptions) Complete(args []string) error {
+func (o *VerifyOptions) Complete(args []string) (err error) {
 	if len(args) != 1 {
 		return fmt.Errorf("verify expects one argument, the release image pull spec")
 	}
@@ -126,7 +139,12 @@ func (o *VerifyOptions) Complete(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() {
+		closeErr := f.Close()
+		if err == nil {
+			err = closeErr
+		}
+	}()
 	o.mappings, err = parseRepositoryMappings(f)
 	return err
 }
@@ -185,7 +203,9 @@ func (o *VerifyOptions) Run(ctx context.Context) error {
 	}
 	missing, lines := formatVerifyResults(results, verifyDestination(o.To, o.mappings))
 	for _, line := range lines {
-		fmt.Fprintln(o.Out, line)
+		if _, err := fmt.Fprintln(o.Out, line); err != nil {
+			return err
+		}
 	}
 	if missing > 0 {
 		return fmt.Errorf("%s", lines[len(lines)-1])
@@ -197,7 +217,11 @@ func planVerifyProbes(is *imageapi.ImageStream, to string, mappings []repository
 	if is == nil {
 		return nil, fmt.Errorf("release image did not contain an image-references file")
 	}
-	byProbe := map[string]int{}
+	// Merge components only when they request the same repository and digest
+	// through the same client. A mapped image and an unmapped image can name
+	// that same reference; keeping the first component's eligibility would
+	// drop the mapped check or accept the unmapped image.
+	byProbe := map[verifyProbeIdentity]int{}
 	var probes []verifyProbe
 	for _, tag := range is.Spec.Tags {
 		if tag.From == nil || tag.From.Kind != "DockerImage" {
@@ -215,18 +239,20 @@ func planVerifyProbes(is *imageapi.ImageStream, to string, mappings []repository
 		if err != nil {
 			return nil, fmt.Errorf("component %s: %v", tag.Name, err)
 		}
-		key := parsed.String()
-		if i, ok := byProbe[key]; ok {
+		identity := verifyProbeIdentity{
+			ref:     parsed.String(),
+			located: located,
+		}
+		if i, ok := byProbe[identity]; ok {
 			probes[i].label = probes[i].label + ", " + tag.Name
 			continue
 		}
-		byProbe[key] = len(probes)
+		byProbe[identity] = len(probes)
 		probes = append(probes, verifyProbe{
-			label:     tag.Name,
-			digest:    src.ID,
-			ref:       parsed,
-			rewritten: rewritten.Exact() != src.Exact(),
-			located:   located,
+			label:   tag.Name,
+			digest:  src.ID,
+			ref:     parsed,
+			located: identity.located,
 		})
 	}
 	if len(probes) == 0 {
@@ -373,8 +399,11 @@ func probeReleaseImages(ctx context.Context, probes []verifyProbe, direct, mirro
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			// A mapping or --to already put the digest at this reference, so read
+			// that repository directly. An unlocated reference still names the
+			// upstream repository and is resolved through the mirror file.
 			regCtx := direct
-			if !probe.rewritten {
+			if !probe.located {
 				regCtx = mirrored
 			}
 			results[i] = verifyResult{verifyProbe: probe, err: probeManifest(ctx, regCtx, insecure, probe.ref)}
