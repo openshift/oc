@@ -21,6 +21,7 @@ func NewCmd(f kcmdutil.Factory, streams genericiooptions.IOStreams) *cobra.Comma
 			`),
 	}
 	cmd.AddCommand(NewInfo(f, streams))
+	cmd.AddCommand(NewVerify(f, streams))
 	cmd.AddCommand(NewRelease(f, streams))
 	cmd.AddCommand(NewExtract(f, streams))
 	cmd.AddCommand(NewMirror(f, streams))
