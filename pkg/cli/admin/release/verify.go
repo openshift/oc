@@ -173,17 +173,11 @@ func (o *VerifyOptions) Run(ctx context.Context) error {
 		return err
 	}
 
-	direct, err := o.SecurityOptions.Context()
+	base, err := o.SecurityOptions.Context()
 	if err != nil {
 		return err
 	}
-	mirrored := direct
-	switch {
-	case o.IDMSFile != "":
-		mirrored = direct.WithAlternateBlobSourceStrategy(strategy.NewIDMSExplicitStrategy(o.IDMSFile))
-	case o.ICSPFile != "":
-		mirrored = direct.WithAlternateBlobSourceStrategy(strategy.NewICSPExplicitStrategy(o.ICSPFile))
-	}
+	direct, mirrored := verifyRegistryContexts(base, o.IDMSFile, o.ICSPFile)
 
 	results := probeReleaseImages(ctx, probes, direct, mirrored, o.SecurityOptions.Insecure, o.ParallelOptions.MaxPerRegistry)
 	missing, lines := formatVerifyResults(results, verifyDestination(o.To, o.mappings))
@@ -400,6 +394,66 @@ func formatVerifyResults(results []verifyResult, destination string) (int, []str
 	}
 	lines = append(lines, verifySummary(len(results)-missing, missing, destination))
 	return missing, lines
+}
+
+// verifyRegistryContexts returns a client for pull specs that already name a mirror
+// and a client for specs that still name the upstream repository.
+//
+// Reading the release image attaches an IDMS or ICSP strategy to the shared
+// context, and WithAlternateBlobSourceStrategy updates that same context.
+// A copied direct client keeps --to and --mapping reads on the repository
+// they were rewritten to. The mirror client drops the upstream repository so
+// a digest served only from upstream is not reported as present in the mirror.
+func verifyRegistryContexts(base *registryclient.Context, idmsFile, icspFile string) (direct, mirrored *registryclient.Context) {
+	direct = base.Copy()
+	mirrored = direct
+	switch {
+	case idmsFile != "":
+		mirrored = base.Copy().WithAlternateBlobSourceStrategy(mirrorOnlyStrategy{inner: strategy.NewIDMSExplicitStrategy(idmsFile)})
+	case icspFile != "":
+		mirrored = base.Copy().WithAlternateBlobSourceStrategy(mirrorOnlyStrategy{inner: strategy.NewICSPExplicitStrategy(icspFile)})
+	}
+	return direct, mirrored
+}
+
+// mirrorOnlyStrategy drops the upstream repository from an alternate-source list.
+// An empty list is returned as an error because the registry client treats an
+// empty alternate list as "read the original repository".
+type mirrorOnlyStrategy struct {
+	inner registryclient.AlternateBlobSourceStrategy
+}
+
+var _ registryclient.AlternateBlobSourceStrategy = mirrorOnlyStrategy{}
+
+func (s mirrorOnlyStrategy) FirstRequest(ctx context.Context, locator imagereference.DockerImageReference) ([]imagereference.DockerImageReference, error) {
+	alternates, err := s.inner.FirstRequest(ctx, locator)
+	if err != nil {
+		return nil, err
+	}
+	return mirrorsOnly(locator, alternates)
+}
+
+func (s mirrorOnlyStrategy) OnFailure(ctx context.Context, locator imagereference.DockerImageReference) ([]imagereference.DockerImageReference, error) {
+	alternates, err := s.inner.OnFailure(ctx, locator)
+	if err != nil {
+		return nil, err
+	}
+	return mirrorsOnly(locator, alternates)
+}
+
+func mirrorsOnly(locator imagereference.DockerImageReference, alternates []imagereference.DockerImageReference) ([]imagereference.DockerImageReference, error) {
+	source := locator.AsRepository().AsV2()
+	mirrors := make([]imagereference.DockerImageReference, 0, len(alternates))
+	for _, alt := range alternates {
+		if alt.AsRepository().AsV2() == source {
+			continue
+		}
+		mirrors = append(mirrors, alt)
+	}
+	if len(mirrors) == 0 {
+		return nil, fmt.Errorf("no mirror location found for %s", locator.Exact())
+	}
+	return mirrors, nil
 }
 
 func firstVerifyLine(message string) string {

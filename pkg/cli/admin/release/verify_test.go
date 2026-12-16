@@ -1,6 +1,9 @@
 package release
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -8,6 +11,8 @@ import (
 
 	imageapi "github.com/openshift/api/image/v1"
 	imagereference "github.com/openshift/library-go/pkg/image/reference"
+	"github.com/openshift/library-go/pkg/image/registryclient"
+	"github.com/openshift/oc/pkg/cli/image/strategy"
 )
 
 const testDigestA = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -139,6 +144,158 @@ func TestFormatVerifyResults(t *testing.T) {
 	if lines[2] != "1 present, 1 missing." {
 		t.Fatalf("summary %q", lines[2])
 	}
+}
+
+func TestVerifyRegistryContextsSeparateDirectReads(t *testing.T) {
+	base := registryclient.NewContext(nil, nil)
+	base.Retries = 3
+	// Loading the release image attaches a strategy to the shared context.
+	base.Alternates = strategy.NewIDMSExplicitStrategy("already-set.yaml")
+
+	direct, mirrored := verifyRegistryContexts(base, "idms.yaml", "")
+	if direct == mirrored || direct == base || mirrored == base {
+		t.Fatal("expected distinct clients")
+	}
+	if direct.Alternates != nil {
+		t.Fatal("rewritten pull specs must be read without an alternate strategy")
+	}
+	if _, ok := mirrored.Alternates.(mirrorOnlyStrategy); !ok {
+		t.Fatalf("mirrored strategy type %T", mirrored.Alternates)
+	}
+	if direct.Retries != 3 || mirrored.Retries != 3 {
+		t.Fatalf("direct retries %d, mirrored retries %d", direct.Retries, mirrored.Retries)
+	}
+
+	direct, mirrored = verifyRegistryContexts(base, "", "")
+	if mirrored != direct {
+		t.Fatal("expected one client when no mirror file is set")
+	}
+	if direct.Alternates != nil {
+		t.Fatal("expected no alternate strategy")
+	}
+}
+
+func TestMirrorsOnlyDropsUpstreamRepository(t *testing.T) {
+	locator := mustParse(t, "docker.io/library/busybox@"+testDigestA)
+	mirror := mustParse(t, "mirror.example.com/busybox")
+	// The explicit strategy stores the source with Docker Hub rewritten to the v2 registry.
+	source := mustParse(t, "registry-1.docker.io/library/busybox")
+
+	got, err := mirrorsOnly(locator, []imagereference.DockerImageReference{mirror, source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refs := refExact(got); len(refs) != 1 || refs[0] != "mirror.example.com/busybox" {
+		t.Fatalf("got %v", refs)
+	}
+
+	_, err = mirrorsOnly(locator, []imagereference.DockerImageReference{source})
+	if err == nil {
+		t.Fatal("expected an error when the only location is the upstream repository")
+	}
+}
+
+func TestMirrorOnlyStrategyOmitsIDMSUpstream(t *testing.T) {
+	path := writeTempFile(t, "idms.yaml", `
+apiVersion: config.openshift.io/v1
+kind: ImageDigestMirrorSet
+metadata:
+  name: example
+spec:
+  imageDigestMirrors:
+  - mirrors:
+    - mirror.example.com/ocp/release
+    - mirror.example.net/ocp/release
+    source: quay.io/openshift-release-dev/ocp-v4.0-art-dev
+    mirrorSourcePolicy: AllowContactingSource
+`)
+	image := mustParse(t, "quay.io/openshift-release-dev/ocp-v4.0-art-dev@"+testDigestA)
+	inner := strategy.NewIDMSExplicitStrategy(path)
+
+	withSource, err := inner.FirstRequest(context.Background(), image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refs := refExact(withSource); !containsExact(refs, "quay.io/openshift-release-dev/ocp-v4.0-art-dev") {
+		t.Fatalf("explicit strategy = %v, want the upstream repository included", refs)
+	}
+
+	wrapped := mirrorOnlyStrategy{inner: strategy.NewIDMSExplicitStrategy(path)}
+	mirrors, err := wrapped.FirstRequest(context.Background(), image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"mirror.example.com/ocp/release", "mirror.example.net/ocp/release"}
+	if refs := refExact(mirrors); strings.Join(refs, ",") != strings.Join(want, ",") {
+		t.Fatalf("got %v, want %v", refs, want)
+	}
+
+	// OnFailure returns the cached list, which still contains the upstream repository.
+	again, err := wrapped.OnFailure(context.Background(), image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refs := refExact(again); strings.Join(refs, ",") != strings.Join(want, ",") {
+		t.Fatalf("OnFailure got %v, want %v", refs, want)
+	}
+}
+
+func TestMirrorOnlyStrategyOmitsICSPUpstream(t *testing.T) {
+	path := writeTempFile(t, "icsp.yaml", `
+apiVersion: operator.openshift.io/v1alpha1
+kind: ImageContentSourcePolicy
+metadata:
+  name: example
+spec:
+  repositoryDigestMirrors:
+  - mirrors:
+    - mirror.example.com/ocp/release
+    source: quay.io/openshift-release-dev/ocp-v4.0-art-dev
+`)
+	image := mustParse(t, "quay.io/openshift-release-dev/ocp-v4.0-art-dev@"+testDigestA)
+	wrapped := mirrorOnlyStrategy{inner: strategy.NewICSPExplicitStrategy(path)}
+	mirrors, err := wrapped.FirstRequest(context.Background(), image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refs := refExact(mirrors); len(refs) != 1 || refs[0] != "mirror.example.com/ocp/release" {
+		t.Fatalf("got %v", refs)
+	}
+}
+
+func mustParse(t *testing.T, spec string) imagereference.DockerImageReference {
+	t.Helper()
+	ref, err := imagereference.Parse(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ref
+}
+
+func writeTempFile(t *testing.T, name, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(strings.TrimSpace(body)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func refExact(refs []imagereference.DockerImageReference) []string {
+	out := make([]string, len(refs))
+	for i, ref := range refs {
+		out[i] = ref.Exact()
+	}
+	return out
+}
+
+func containsExact(refs []string, want string) bool {
+	for _, ref := range refs {
+		if ref == want {
+			return true
+		}
+	}
+	return false
 }
 
 func dockerTag(name, pullspec string) imageapi.TagReference {
