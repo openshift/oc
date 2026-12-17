@@ -78,7 +78,7 @@ func NewCmdGetToken(f kcmdutil.Factory, streams genericiooptions.IOStreams) *cob
 	o := NewGetTokenOptions(streams)
 
 	cmd := &cobra.Command{
-		Use:     "get-token --oidc-client-id=CLIENT_ID --oidc-issuer-url=ISSUER_URL",
+		Use:     "get-token --client-id=CLIENT_ID --issuer-url=ISSUER_URL",
 		Short:   "Experimental: Get token from external OIDC issuer as credentials exec plugin",
 		Long:    getTokenLong,
 		Example: getTokenExample,
