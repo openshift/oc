@@ -134,7 +134,13 @@ func NewRelease(f kcmdutil.Factory, streams genericiooptions.IOStreams) *cobra.C
 	// properties of the release
 	flags.StringVar(&o.Name, "name", o.Name, "The name of the release. Will default to the current time.")
 	flags.StringSliceVar(&o.PreviousVersions, "previous", o.PreviousVersions, "A list of semantic versions that should precede this version in the release manifest.")
-	flags.StringSliceVar(&o.NextVersions, "next", o.NextVersions, "A list of semantic versions that should succeed this version in the release manifest. Using --next can potentially cause regressions given the release does not exist. Use with caution")
+	flags.StringSliceVar(&o.NextVersions, "next", o.NextVersions,
+		"A list of semantic versions that should succeed this version in the release manifest. "+
+			"Each version is the destination of an upgrade path from the release being built. "+
+			"Use --next with caution. "+
+			"Moving from a newly built release to an older, already published payload can cause regressions. "+
+			"Verify the upgrade against that exact payload before declaring the path. "+
+			"If the destination is still being prepared, verify the upgrade path and declare the source release with --previous when building the destination.")
 	flags.StringVar(&o.ReleaseMetadata, "metadata", o.ReleaseMetadata, "A JSON object to attach as the metadata for the release manifest.")
 	flags.BoolVar(&o.ForceManifest, "release-manifest", o.ForceManifest, "If true, a release manifest will be created using --name as the semantic version.")
 	flags.BoolVar(&o.KeepManifestList, "keep-manifest-list", o.KeepManifestList, "If an image is part of a manifest list, always mirror the list even if only one image is found.")
