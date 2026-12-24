@@ -125,6 +125,19 @@ type IngressControllerSpecApplyConfiguration struct {
 	//
 	// If unset, defaults are used. See NodePlacement for more details.
 	NodePlacement *NodePlacementApplyConfiguration `json:"nodePlacement,omitempty"`
+	// resources optionally configures per-replica resources for the router and
+	// haproxy containers independently. At least one container must be configured.
+	// When omitted, the platform is left to choose reasonable defaults, which
+	// are subject to change over time. The current defaults are requests of 25m
+	// CPU and 64Mi memory for router, requests of 100m CPU and 256Mi memory for
+	// haproxy, and no limits for either container.
+	//
+	// The values set here are not validated against what the workload needs;
+	// setting them too low or too high can make the router unavailable, and Red
+	// Hat does not support issues caused by such values. See the request and
+	// limit fields for the specific risks of each. The cluster administrator is
+	// responsible for choosing appropriate values.
+	Resources *IngressControllerResourcesApplyConfiguration `json:"resources,omitempty"`
 	// tlsSecurityProfile specifies settings for TLS connections for ingresscontrollers.
 	//
 	// If unset, the default is based on the apiservers.config.openshift.io/cluster resource.
@@ -288,13 +301,20 @@ type IngressControllerSpecApplyConfiguration struct {
 	// haproxyVersion specifies the HAProxy version to use for this
 	// IngressController.
 	//
-	// OpenShift 5.1 continues with HAProxy 3.2 (same minor version introduced
-	// in OpenShift 5.0) and does not introduce a new HAProxy version.
+	// OpenShift 5.1 uses HAProxy 3.2 as its default version and supports
+	// HAProxy 3.4 as an explicit, non-default opt-in.
 	//
 	// Valid values for OpenShift 5.1:
 	// - Unset (default): Uses HAProxy 3.2 (the default for OpenShift 5.1)
 	// - "3.2": Uses the latest HAProxy 3.2.z available for this OpenShift
 	// release and pins the minor version.
+	// - "3.4": Uses the latest HAProxy 3.4.z available for this OpenShift
+	// release. This is an explicit opt-in; HAProxy 3.4 is not the default.
+	//
+	// Planned lifecycle for later OpenShift releases:
+	// - OpenShift 5.2 plans to make HAProxy 3.4 the default when this field is
+	// unset, while continuing to support "3.2" as an explicit selection.
+	// - OpenShift 5.3 plans to retire support for selecting HAProxy 3.2.
 	//
 	// Note: HAProxy 2.8 support has been dropped in OpenShift 5.1. Upgrading
 	// from OpenShift 5.0 with haproxyVersion set to "2.8" is blocked.
@@ -372,6 +392,14 @@ func (b *IngressControllerSpecApplyConfiguration) WithRouteSelector(value *metav
 // If called multiple times, the NodePlacement field is set to the value of the last call.
 func (b *IngressControllerSpecApplyConfiguration) WithNodePlacement(value *NodePlacementApplyConfiguration) *IngressControllerSpecApplyConfiguration {
 	b.NodePlacement = value
+	return b
+}
+
+// WithResources sets the Resources field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Resources field is set to the value of the last call.
+func (b *IngressControllerSpecApplyConfiguration) WithResources(value *IngressControllerResourcesApplyConfiguration) *IngressControllerSpecApplyConfiguration {
+	b.Resources = value
 	return b
 }
 

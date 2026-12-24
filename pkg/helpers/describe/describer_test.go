@@ -9,12 +9,11 @@ import (
 	"testing"
 	"text/tabwriter"
 
-	configv1alpha1 "github.com/openshift/api/config/v1alpha1"
-
 	v1 "github.com/openshift/api/quota/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/openshift/api"
+	apiextensionsv1 "github.com/openshift/api/apiextensions/v1"
 	appsv1 "github.com/openshift/api/apps/v1"
 	authenticationv1alpha1 "github.com/openshift/api/authentication/v1alpha1"
 	authorizationv1 "github.com/openshift/api/authorization/v1"
@@ -25,6 +24,7 @@ import (
 	imagev1 "github.com/openshift/api/image/v1"
 	monitoringv1 "github.com/openshift/api/monitoring/v1"
 	oauthv1 "github.com/openshift/api/oauth/v1"
+	pkiv1 "github.com/openshift/api/pki/v1"
 	projectv1 "github.com/openshift/api/project/v1"
 	securityv1 "github.com/openshift/api/security/v1"
 	templatev1 "github.com/openshift/api/template/v1"
@@ -51,7 +51,6 @@ var DescriberCoverageExceptions = []reflect.Type{
 	reflect.TypeOf(&buildv1.BuildLog{}),                              // normal users don't ever look at these
 	reflect.TypeOf(&buildv1.BuildLogOptions{}),                       // normal users don't ever look at these
 	reflect.TypeOf(&buildv1.BinaryBuildRequestOptions{}),             // normal users don't ever look at these
-	reflect.TypeOf(&configv1alpha1.Backup{}),                         // normal users don't ever look at these
 	reflect.TypeOf(&buildv1.BuildRequest{}),                          // normal users don't ever look at these
 	reflect.TypeOf(&appsv1.DeploymentConfigRollback{}),               // normal users don't ever look at these
 	reflect.TypeOf(&appsv1.DeploymentLog{}),                          // normal users don't ever look at these
@@ -75,6 +74,21 @@ var DescriberCoverageExceptions = []reflect.Type{
 
 	// Generated configuration file read by the oauth-apiserver, not a cluster resource.
 	reflect.TypeOf(&authenticationv1alpha1.AuthenticationConfiguration{}),
+
+	// pki.openshift.io/v1 resources are machine-written observations of what
+	// the cert rotation controllers published. A per-object describer would
+	// show a thumbprint and an ordinal in isolation, which is not what an
+	// operator needs; the chain and the rotation state are rendered as a whole
+	// by 'oc alpha render-cert-chain'.
+	reflect.TypeOf(&pkiv1.SigningCertificateDefinition{}),
+	reflect.TypeOf(&pkiv1.SigningCertificate{}),
+	reflect.TypeOf(&pkiv1.CABundleDefinition{}),
+	reflect.TypeOf(&pkiv1.CABundle{}),
+	reflect.TypeOf(&pkiv1.LeafCertificateDefinition{}),
+	reflect.TypeOf(&pkiv1.LeafCertificate{}),
+
+	// Consumed by API machinery rather than read by users.
+	reflect.TypeOf(&apiextensionsv1.CompatibilityRequirement{}),
 
 	// these resources are descrbied with custom resource definitions
 	reflect.TypeOf(&consolev1.ConsoleCLIDownload{}),
