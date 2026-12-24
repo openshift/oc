@@ -1,0 +1,28 @@
+apiVersion: pki.openshift.io/v1
+kind: LeafCertificateDefinition
+metadata:
+  name: kube-apiserver-to-kubelet-client
+spec:
+  signingCertificateDefinition:
+    name: kube-control-plane-signer
+  secret:
+    namespace: openshift-kube-apiserver
+    name: kubelet-client
+status:
+  nextLeafCertificateOrdinal: 1
+---
+apiVersion: pki.openshift.io/v1
+kind: LeafCertificate
+metadata:
+  name: kube-apiserver-to-kubelet-client-0
+  creationTimestamp: "2026-01-02T03:04:07Z"
+spec:
+  leafCertificateDefinition:
+    name: kube-apiserver-to-kubelet-client
+  algorithm: RSA-2048
+  thumbprint: dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+status:
+  issuer:
+    thumbprint: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    signingCertificate:
+      name: kube-control-plane-signer-0

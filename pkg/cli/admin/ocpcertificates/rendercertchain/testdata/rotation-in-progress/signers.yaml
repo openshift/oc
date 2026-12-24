@@ -1,0 +1,55 @@
+apiVersion: pki.openshift.io/v1
+kind: SigningCertificateDefinition
+metadata:
+  name: kube-control-plane-signer
+spec:
+  secret:
+    namespace: openshift-kube-apiserver-operator
+    name: kube-control-plane-signer
+status:
+  nextSigningCertificateOrdinal: 2
+---
+apiVersion: pki.openshift.io/v1
+kind: SigningCertificateDefinition
+metadata:
+  name: aggregator-front-proxy-signer
+spec:
+  secret:
+    namespace: openshift-kube-apiserver-operator
+    name: aggregator-client-signer
+status:
+  nextSigningCertificateOrdinal: 1
+---
+apiVersion: pki.openshift.io/v1
+kind: SigningCertificateList
+items:
+- apiVersion: pki.openshift.io/v1
+  kind: SigningCertificate
+  metadata:
+    name: kube-control-plane-signer-0
+    creationTimestamp: "2026-01-02T03:04:05Z"
+  spec:
+    signingCertificateDefinition:
+      name: kube-control-plane-signer
+    algorithm: RSA-2048
+    thumbprint: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+- apiVersion: pki.openshift.io/v1
+  kind: SigningCertificate
+  metadata:
+    name: kube-control-plane-signer-1
+    creationTimestamp: "2026-06-02T03:04:05Z"
+  spec:
+    signingCertificateDefinition:
+      name: kube-control-plane-signer
+    algorithm: ECDSA-P256
+    thumbprint: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+- apiVersion: pki.openshift.io/v1
+  kind: SigningCertificate
+  metadata:
+    name: aggregator-front-proxy-signer-0
+    creationTimestamp: "2026-01-02T03:04:05Z"
+  spec:
+    signingCertificateDefinition:
+      name: aggregator-front-proxy-signer
+    algorithm: RSA-2048
+    thumbprint: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc

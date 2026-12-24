@@ -10,6 +10,7 @@ import (
 	"github.com/openshift/oc/pkg/cli/admin/ocpcertificates/certregen"
 	"github.com/openshift/oc/pkg/cli/admin/ocpcertificates/monitorregeneration"
 	"github.com/openshift/oc/pkg/cli/admin/ocpcertificates/regeneratemco"
+	"github.com/openshift/oc/pkg/cli/admin/ocpcertificates/rendercertchain"
 	"github.com/openshift/oc/pkg/cli/admin/ocpcertificates/trustpurge"
 )
 
@@ -34,6 +35,7 @@ func NewCommandOCPCertificates(f kcmdutil.Factory, streams genericiooptions.IOSt
 		regeneratemco.NewCmdUpdateUserData(f, streams),
 		monitorregeneration.NewCmdMonitorCertificates(f, streams),
 		trustpurge.NewCmdRemoveOldTrust(f, streams),
+		rendercertchain.NewCmdRenderCertChain(f, streams),
 	)
 
 	return cmds

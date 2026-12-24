@@ -1,0 +1,77 @@
+apiVersion: pki.openshift.io/v1
+kind: CABundleDefinition
+metadata:
+  name: kube-apiserver-client-ca
+spec:
+  configMap:
+    namespace: openshift-kube-apiserver
+    name: client-ca
+  sources:
+  - type: SigningCertificateDefinition
+    signingCertificateDefinition:
+      name: kube-control-plane-signer
+  - type: SigningCertificateDefinition
+    signingCertificateDefinition:
+      name: aggregator-front-proxy-signer
+  - type: ConfigMap
+    configMap:
+      namespace: openshift-config
+      name: user-ca-bundle
+status:
+  nextCABundleOrdinal: 2
+---
+apiVersion: pki.openshift.io/v1
+kind: CABundle
+metadata:
+  name: kube-apiserver-client-ca-0
+  creationTimestamp: "2026-01-02T03:04:06Z"
+spec:
+  caBundleDefinition:
+    name: kube-apiserver-client-ca
+  certificateThumbprints:
+  - aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  - cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  thumbprint: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+status:
+  sources:
+  - thumbprint: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    references:
+    - type: SigningCertificate
+      signingCertificate:
+        name: kube-control-plane-signer-0
+  - thumbprint: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+    references:
+    - type: SigningCertificate
+      signingCertificate:
+        name: aggregator-front-proxy-signer-0
+---
+apiVersion: pki.openshift.io/v1
+kind: CABundle
+metadata:
+  name: kube-apiserver-client-ca-1
+  creationTimestamp: "2026-06-02T03:04:06Z"
+spec:
+  caBundleDefinition:
+    name: kube-apiserver-client-ca
+  certificateThumbprints:
+  - aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  - bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  - cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  thumbprint: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+status:
+  sources:
+  - thumbprint: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    references:
+    - type: SigningCertificate
+      signingCertificate:
+        name: kube-control-plane-signer-0
+  - thumbprint: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    references:
+    - type: SigningCertificate
+      signingCertificate:
+        name: kube-control-plane-signer-1
+  - thumbprint: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+    references:
+    - type: SigningCertificate
+      signingCertificate:
+        name: aggregator-front-proxy-signer-0

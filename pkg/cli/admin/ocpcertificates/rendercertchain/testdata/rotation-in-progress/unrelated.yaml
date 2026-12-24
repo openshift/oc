@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: client-ca
+  namespace: openshift-kube-apiserver
+data:
+  ca-bundle.crt: |
+    -----BEGIN CERTIFICATE-----
+    not a real certificate
+    -----END CERTIFICATE-----
