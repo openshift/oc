@@ -34,10 +34,20 @@ type gitInterface interface {
 
 var noSuchRepo = errors.New("location is not a git repo")
 
+// Keep automatic maintenance in the foreground so detached Git helpers
+// don't accumulate as zombies in containers without a reaping PID 1.
+// Git 2.47 added maintenance.autoDetach; older Git uses gc.autoDetach.
+func gitCommand(args ...string) *exec.Cmd {
+	return exec.Command("git", append([]string{
+		"-c", "maintenance.autoDetach=false",
+		"-c", "gc.autoDetach=false",
+	}, args...)...)
+}
+
 func (g *git) exec(command ...string) (string, error) {
 	buf := &bytes.Buffer{}
 	bufErr := &bytes.Buffer{}
-	cmd := exec.Command("git", command...)
+	cmd := gitCommand(command...)
 	cmd.Dir = g.path
 	cmd.Stdout = buf
 	cmd.Stderr = bufErr
@@ -50,7 +60,7 @@ func (g *git) exec(command ...string) (string, error) {
 }
 
 func (g *git) streamExec(out, errOut io.Writer, command ...string) error {
-	cmd := exec.Command("git", command...)
+	cmd := gitCommand(command...)
 	cmd.Dir = g.path
 	cmd.Stdout = out
 	cmd.Stderr = errOut
@@ -69,7 +79,7 @@ func (g *git) ChangeContext(path string) (*git, error) {
 }
 
 func (g *git) Clone(repository string, out, errOut io.Writer) error {
-	cmd := exec.Command("git", "clone", "--filter=blob:none", "--bare", "--origin="+remoteNameForRepo(repository), repository, g.path)
+	cmd := gitCommand("clone", "--filter=blob:none", "--bare", "--origin="+remoteNameForRepo(repository), repository, g.path)
 	cmd.Stdout = out
 	cmd.Stderr = errOut
 	return cmd.Run()
@@ -156,7 +166,7 @@ func (g *git) ensureFullClone(out, errOut io.Writer) error {
 		return fmt.Errorf("Failed to mark git directory as not bare: %s", out)
 	}
 	out.Write([]byte(fmt.Sprintf("Converting %s to a non-bare git repo", g.path)))
-	cmd := exec.Command("git", "reset", "--hard")
+	cmd := gitCommand("reset", "--hard")
 	cmd.Dir = g.path
 	cmd.Stdout = out
 	cmd.Stderr = errOut
