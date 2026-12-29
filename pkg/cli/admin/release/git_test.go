@@ -1,12 +1,39 @@
 package release
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/diff"
 )
+
+func TestGitMaintenanceStaysInForeground(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	g := &git{path: t.TempDir()}
+	config := filepath.Join(g.path, "gitconfig")
+	if err := os.WriteFile(config, []byte("[maintenance]\n\tautoDetach = true\n[gc]\n\tautoDetach = true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", config)
+	for _, key := range []string{"maintenance.autoDetach", "gc.autoDetach"} {
+		t.Run(key, func(t *testing.T) {
+			got, err := g.exec("config", "--bool", "--get", key)
+			if err != nil {
+				t.Fatalf("git config: %v: %s", err, got)
+			}
+			if strings.TrimSpace(got) != "false" {
+				t.Errorf("expected %s=false, got %q", key, got)
+			}
+		})
+	}
+}
 
 type fakeGit struct {
 	input  string
