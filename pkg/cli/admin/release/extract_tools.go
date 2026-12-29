@@ -1183,16 +1183,101 @@ func copyAndReplace(w io.Writer, r io.Reader, bufferSize int, replacements []rep
 
 }
 
-func findClusterIncludeConfigFromInstallConfig(installConfigPath string, files []extractedFile) (manifestInclusionConfiguration, error) {
-	config := manifestInclusionConfiguration{}
-
+// reportedClientVersion returns the version of the release this 'oc' was extracted from,
+// falling back to the version it was built from. It returns "unknown" rather than an error
+// when neither can be determined.
+func reportedClientVersion() string {
 	clientVersion, reportedVersion, err := version.ExtractVersion()
 	if err != nil {
-		return config, err
+		klog.Warningf("Failed to determine the version of this 'oc': %v", err)
+		return "unknown"
 	}
 	if reportedVersion == "" {
 		reportedVersion = clientVersion.String()
 	}
+	if reportedVersion == "" {
+		return "unknown"
+	}
+	return reportedVersion
+}
+
+// sameMinorVersion returns true when a and b are semantic versions sharing a major and
+// minor version. It returns false when either of them cannot be parsed, so that callers
+// report a possible difference instead of assuming the two match.
+func sameMinorVersion(a, b string) bool {
+	parsedA, err := semver.ParseTolerant(a)
+	if err != nil {
+		klog.V(2).Infof("Failed to parse %q as a semantic version: %v", a, err)
+		return false
+	}
+	parsedB, err := semver.ParseTolerant(b)
+	if err != nil {
+		klog.V(2).Infof("Failed to parse %q as a semantic version: %v", b, err)
+		return false
+	}
+	return parsedA.Major == parsedB.Major && parsedA.Minor == parsedB.Minor
+}
+
+// capabilitySetMayDifferMessages returns the warnings to report when the capability sets
+// used to decide manifest inclusion were defined by a minor version other than the one of
+// the release being extracted, which makes them possibly inaccurate for that release:
+//
+//   - when the baseline capability set is vCurrent, the set of enabled capabilities may
+//     differ, because capabilities the newer minor version adds to vCurrent are implicitly
+//     enabled on update, and
+//   - the set of known capabilities may differ, because the newer minor version may define
+//     capabilities the older one has never heard of.
+//
+// capabilities is the baseline selection the capability sets were derived from; a nil
+// capabilities, or an empty baselineCapabilitySet, means vCurrent, matching the cluster's
+// own default. source names where the capability sets came from, e.g. "this 'oc'", and
+// sourceVersion is the minor version that defined them; it may be "unknown" or otherwise
+// unparseable when it could not be determined. targetVersion is the version of the
+// release being extracted, and may be empty or a non-semver value when it could not be
+// determined; in either case the messages avoid claiming a definite difference.
+func capabilitySetMayDifferMessages(capabilities *configv1.ClusterVersionCapabilitiesSpec, source, sourceVersion, targetVersion string) []string {
+	if targetVersion != "" && sameMinorVersion(sourceVersion, targetVersion) {
+		return nil
+	}
+
+	reason := fmt.Sprintf("the version of the release being extracted is unknown, and it may not be the same minor version as %s (%s)", source, sourceVersion)
+	if targetVersion != "" {
+		if _, err := semver.ParseTolerant(sourceVersion); err != nil {
+			// sameMinorVersion returned false because the source version could not be
+			// told apart from the target, not because they are known to differ.
+			reason = fmt.Sprintf("the version of %s cannot be determined, and the %s release being extracted may not be the same minor version", source, targetVersion)
+		} else if _, err := semver.ParseTolerant(targetVersion); err != nil {
+			// Same reasoning for the target: we cannot tell the two minor versions
+			// apart, so don't claim they differ.
+			reason = fmt.Sprintf("the version of the release being extracted (%q) cannot be parsed, and it may not be the same minor version as %s (%s)", targetVersion, source, sourceVersion)
+		} else {
+			reason = fmt.Sprintf("the %s release being extracted is not the same minor version as %s (%s)", targetVersion, source, sourceVersion)
+		}
+	}
+
+	var messages []string
+	baseline := configv1.ClusterVersionCapabilitySetCurrent
+	if capabilities != nil && capabilities.BaselineCapabilitySet != "" {
+		baseline = capabilities.BaselineCapabilitySet
+	}
+	if baseline == configv1.ClusterVersionCapabilitySetCurrent {
+		messages = append(messages, fmt.Sprintf("Because %s, the actual %s capability set may differ.", reason, baseline))
+	}
+	return append(messages, fmt.Sprintf("Because %s, the known capability set may differ.", reason))
+}
+
+// logCapabilitySetMayDiffer logs capabilitySetMayDifferMessages. The messages are
+// informational: an inaccurate capability set only means that manifests may be included or
+// excluded when the eventual cluster would decide otherwise, so nothing here blocks the
+// extraction.
+func logCapabilitySetMayDiffer(capabilities *configv1.ClusterVersionCapabilitiesSpec, source, sourceVersion, targetVersion string) {
+	for _, message := range capabilitySetMayDifferMessages(capabilities, source, sourceVersion, targetVersion) {
+		klog.Info(message)
+	}
+}
+
+func findClusterIncludeConfigFromInstallConfig(installConfigPath string, files []extractedFile, releaseVersion string) (manifestInclusionConfiguration, error) {
+	config := manifestInclusionConfiguration{}
 
 	installConfigBytes, err := os.ReadFile(installConfigPath)
 	if err != nil {
@@ -1220,14 +1305,13 @@ func findClusterIncludeConfigFromInstallConfig(installConfigPath string, files [
 		if enabled, ok := configv1.ClusterVersionCapabilitySets[data.Capabilities.BaselineCapabilitySet]; !ok {
 			return config, fmt.Errorf("unrecognized baselineCapabilitySet %q", data.Capabilities.BaselineCapabilitySet)
 		} else {
-			if data.Capabilities.BaselineCapabilitySet == configv1.ClusterVersionCapabilitySetCurrent {
-				klog.Infof("If the eventual cluster will not be the same minor version as this %s 'oc', the actual %s capability set may differ.", reportedVersion, data.Capabilities.BaselineCapabilitySet)
-			}
 			config.Capabilities.EnabledCapabilities = append(config.Capabilities.EnabledCapabilities, enabled...)
 		}
 		config.Capabilities.EnabledCapabilities = append(config.Capabilities.EnabledCapabilities, data.Capabilities.AdditionalEnabledCapabilities...)
 
-		klog.Infof("If the eventual cluster will not be the same minor version as this %s 'oc', the known capability sets may differ.", reportedVersion)
+		// The capability sets come from the openshift/api this 'oc' was compiled against,
+		// so they are the ones its own minor version defines.
+		logCapabilitySetMayDiffer(data.Capabilities, "this 'oc'", reportedClientVersion(), releaseVersion)
 		config.Capabilities.KnownCapabilities = configv1.KnownClusterVersionCapabilities
 	}
 
@@ -1245,7 +1329,7 @@ func findClusterIncludeConfigFromInstallConfig(installConfigPath string, files [
 	return config, nil
 }
 
-func findClusterIncludeConfig(ctx context.Context, restConfig *rest.Config) (manifestInclusionConfiguration, error) {
+func findClusterIncludeConfig(ctx context.Context, restConfig *rest.Config, releaseVersion string) (manifestInclusionConfiguration, error) {
 	config := manifestInclusionConfiguration{}
 
 	client, err := configv1client.NewForConfig(restConfig)
@@ -1272,6 +1356,14 @@ func findClusterIncludeConfig(ctx context.Context, restConfig *rest.Config) (man
 			config.Capabilities.EnabledCapabilities = append(config.Capabilities.EnabledCapabilities, configv1.ClusterVersionCapabilityMachineAPI, build, deploymentConfig, imageRegistry)
 			config.Capabilities.KnownCapabilities = append(config.Capabilities.KnownCapabilities, configv1.ClusterVersionCapabilityMachineAPI, build, deploymentConfig, imageRegistry)
 		}
+
+		// The capability sets come from the cluster's ClusterVersion status, so they are
+		// the ones its own minor version defines. currentVersion is the desired version:
+		// mid-update it can run a minor release ahead of the CVO computing the status,
+		// but it is the same signal this function already uses for feature gates and the
+		// 4.13 special-case, and these messages are informational, so we stay consistent
+		// with that rather than introduce a second notion of the cluster's version.
+		logCapabilitySetMayDiffer(clusterVersion.Spec.Capabilities, "the connected cluster", currentVersion, releaseVersion)
 	}
 
 	if featureGate, err := client.FeatureGates().Get(ctx, "cluster", metav1.GetOptions{}); err != nil {

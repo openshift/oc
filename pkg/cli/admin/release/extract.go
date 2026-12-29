@@ -342,9 +342,29 @@ func (o *ExtractOptions) Run(ctx context.Context) error {
 
 	var metadataVerifyMsg string
 
+	// releaseVersion is the version of the release being extracted, as recorded in the
+	// release image. It is only consumed by log messages, so failing to determine it is
+	// not fatal. The metadata callbacks may be invoked in parallel, so access is
+	// synchronized (the verifier is guarded the same way).
+	var releaseVersionLock sync.Mutex
+	var releaseVersion string
+
 	verifier := imagemanifest.NewVerifier()
 	imageMetadataCallbacks = append(imageMetadataCallbacks, func(m *extract.Mapping, dgst, contentDigest digest.Digest, config *dockerv1client.DockerImageConfig, manifestListDigest digest.Digest) {
 		verifier.Verify(dgst, contentDigest)
+		if version := releaseVersionFromImageConfig(config); version != "" {
+			// opts.Mappings has a single element, the release image, so this callback is
+			// expected to run exactly once. Should that ever stop holding, keep the first
+			// version and say so, instead of silently reporting whichever image happened
+			// to be handled last.
+			releaseVersionLock.Lock()
+			if releaseVersion == "" {
+				releaseVersion = version
+			} else if releaseVersion != version {
+				klog.Warningf("Ignoring release version %q from an additional image; the release being extracted was already determined to be %q.", version, releaseVersion)
+			}
+			releaseVersionLock.Unlock()
+		}
 		if len(ref.Ref.ID) > 0 {
 			metadataVerifyMsg = fmt.Sprintf("Extracted release payload created at %s", config.Created.Format(time.RFC3339))
 		} else {
@@ -463,12 +483,18 @@ func (o *ExtractOptions) Run(ctx context.Context) error {
 
 	include := func(m *manifest.Manifest) error { return nil } // default to including everything
 	if o.Included {
+		// opts.Run has returned, so no metadata callback is still in flight; take the
+		// lock anyway to keep the read ordered against the callback writes.
+		releaseVersionLock.Lock()
+		extractedReleaseVersion := releaseVersion
+		releaseVersionLock.Unlock()
+
 		context := "connected cluster"
 		inclusionConfig := manifestInclusionConfiguration{}
 		if o.InstallConfig == "" {
-			inclusionConfig, err = findClusterIncludeConfig(ctx, o.RESTConfig)
+			inclusionConfig, err = findClusterIncludeConfig(ctx, o.RESTConfig, extractedReleaseVersion)
 		} else {
-			inclusionConfig, err = findClusterIncludeConfigFromInstallConfig(o.InstallConfig, o.files)
+			inclusionConfig, err = findClusterIncludeConfigFromInstallConfig(o.InstallConfig, o.files, extractedReleaseVersion)
 			context = o.InstallConfig
 		}
 		if err != nil {
@@ -670,6 +696,27 @@ func (o *ExtractOptions) extractGit(dir string) error {
 		return kcmdutil.ErrExit
 	}
 	return nil
+}
+
+// releaseVersionFromImageConfig returns the version of the release recorded in the release
+// image's configuration. When it cannot be determined, it logs why and returns the empty
+// string rather than an error.
+func releaseVersionFromImageConfig(config *dockerv1client.DockerImageConfig) string {
+	switch {
+	case config == nil:
+		klog.V(2).Info("Cannot determine the version of the release being extracted: the image has no configuration.")
+	case config.Config == nil:
+		klog.V(2).Info("Cannot determine the version of the release being extracted: the image configuration has no container configuration.")
+	default:
+		version, ok := config.Config.Labels[annotationReleaseVersion]
+		if !ok {
+			klog.V(2).Infof("Cannot determine the version of the release being extracted: the image configuration has no %q label.", annotationReleaseVersion)
+			break
+		}
+		klog.V(4).Infof("The version of the release being extracted is %q.", version)
+		return version
+	}
+	return ""
 }
 
 func validCloudValues() []string {
