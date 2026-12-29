@@ -2,11 +2,19 @@ package release
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"testing"
 
+	"github.com/blang/semver"
 	"github.com/google/go-cmp/cmp"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+
 	configv1 "github.com/openshift/api/config/v1"
+	"github.com/openshift/library-go/pkg/manifest"
 )
 
 func Test_copyAndReplace(t *testing.T) {
@@ -442,6 +450,300 @@ func Test_capabilitySetMayDifferMessages(t *testing.T) {
 			actual := capabilitySetMayDifferMessages(tt.capabilities, tt.source, tt.sourceVersion, tt.targetVersion)
 			if diff := cmp.Diff(tt.expected, actual); diff != "" {
 				t.Errorf("unexpected messages (-expected +actual):\n%s", diff)
+			}
+		})
+	}
+}
+
+// testConfigMap returns a ConfigMap to be used as a payload manifest. Manifest inclusion
+// only looks at the annotations and the resource identity, so any kind will do.
+func testConfigMap(name string, annotations map[string]string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Namespace:   "openshift-test",
+			Annotations: annotations,
+		},
+	}
+}
+
+// testPayloadFiles returns the files of a release payload reporting the given version and
+// holding one manifest per object.
+func testPayloadFiles(t *testing.T, version string, objects ...*corev1.ConfigMap) []extractedFile {
+	t.Helper()
+
+	files := []extractedFile{{
+		name:    "release-metadata",
+		rawData: []byte(fmt.Sprintf(`{"version": %q}`, version)),
+	}}
+
+	for _, object := range objects {
+		raw, err := json.Marshal(object)
+		if err != nil {
+			t.Fatalf("failed to marshal %s: %v", object.Name, err)
+		}
+		manifests, err := manifest.ParseManifests(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("failed to parse the manifest of %s: %v", object.Name, err)
+		}
+		files = append(files, extractedFile{
+			name:      fmt.Sprintf("0000_50_%s.json", object.Name),
+			manifests: manifests,
+		})
+	}
+
+	return files
+}
+
+// fakePayloadFetcher serves payloads by image, and records what it was asked for.
+type fakePayloadFetcher struct {
+	payloads  map[string][]extractedFile
+	err       error
+	requested []string
+}
+
+func (f *fakePayloadFetcher) ReleasePayloadFiles(image string) ([]extractedFile, error) {
+	f.requested = append(f.requested, image)
+	if f.err != nil {
+		return nil, f.err
+	}
+	payload, ok := f.payloads[image]
+	if !ok {
+		return nil, fmt.Errorf("no payload for %s", image)
+	}
+	return payload, nil
+}
+
+func Test_releaseMetadataVersion(t *testing.T) {
+	tests := []struct {
+		name     string
+		files    []extractedFile
+		expected semver.Version
+		error    string
+	}{
+		{
+			name:     "version reported by the payload",
+			files:    []extractedFile{{name: "release-metadata", rawData: []byte(`{"version": "4.14.0-rc.0"}`)}},
+			expected: semver.MustParse("4.14.0-rc.0"),
+		},
+		{
+			name:  "payload without release metadata",
+			files: []extractedFile{{name: "0000_50_test.yaml"}},
+			error: "release metadata version is empty",
+		},
+		{
+			name:  "release metadata that is not JSON",
+			files: []extractedFile{{name: "release-metadata", rawData: []byte("not JSON")}},
+			error: "unable to load release metadata from release payload: invalid character 'o' in literal null (expecting 'u')",
+		},
+		{
+			name:  "release metadata without a version",
+			files: []extractedFile{{name: "release-metadata", rawData: []byte(`{"kind": "cincinnati-metadata-v0"}`)}},
+			error: "release metadata version is empty",
+		},
+		{
+			name:  "version that is not semantic",
+			files: []extractedFile{{name: "release-metadata", rawData: []byte(`{"version": "4.14"}`)}},
+			error: "failed to parse release metadata version 4.14: No Major.Minor.Patch elements found",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			actual, err := releaseMetadataVersion(tt.files)
+			if (err == nil) != (tt.error == "") || (err != nil && err.Error() != tt.error) {
+				t.Fatalf("unexpected error: %v != %q", err, tt.error)
+			}
+			if err != nil {
+				return
+			}
+			if diff := cmp.Diff(tt.expected.String(), actual.String()); diff != "" {
+				t.Errorf("unexpected version (-expected +actual):\n%s", diff)
+			}
+		})
+	}
+}
+
+func Test_addImplicitlyEnabledCapabilities(t *testing.T) {
+	const (
+		currentImage  = "quay.io/openshift-release-dev/ocp-release@sha256:current"
+		imageRegistry = configv1.ClusterVersionCapability("ImageRegistry")
+		profile       = "self-managed-high-availability"
+		otherProfile  = "ibm-cloud-managed"
+	)
+
+	// A manifest is reconciled only if it is annotated for the cluster's profile, so every
+	// fixture carries one, and the capability annotation is what varies between releases.
+	inProfile := func(capabilities ...configv1.ClusterVersionCapability) map[string]string {
+		annotations := map[string]string{fmt.Sprintf("include.release.openshift.io/%s", profile): "true"}
+		for _, capability := range capabilities {
+			annotations[manifest.CapabilityAnnotation] = string(capability)
+		}
+		return annotations
+	}
+	outOfProfile := func(capabilities ...configv1.ClusterVersionCapability) map[string]string {
+		annotations := map[string]string{fmt.Sprintf("include.release.openshift.io/%s", otherProfile): "true"}
+		for _, capability := range capabilities {
+			annotations[manifest.CapabilityAnnotation] = string(capability)
+		}
+		return annotations
+	}
+
+	tests := []struct {
+		name            string
+		capabilities    *configv1.ClusterVersionCapabilitiesStatus
+		profile         *string
+		updateFiles     []extractedFile
+		currentVersion  string
+		currentImage    string
+		fetcher         *fakePayloadFetcher
+		expected        *configv1.ClusterVersionCapabilitiesStatus
+		expectedFetches []string
+		error           string
+	}{
+		{
+			name: "a manifest the cluster reconciles joins a capability in the newer release",
+			capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+				EnabledCapabilities: []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+				KnownCapabilities:   []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+			},
+			profile:        ptr.To(profile),
+			updateFiles:    testPayloadFiles(t, "4.14.0", testConfigMap("registry", inProfile(imageRegistry))),
+			currentVersion: "4.13.12",
+			currentImage:   currentImage,
+			fetcher: &fakePayloadFetcher{payloads: map[string][]extractedFile{
+				currentImage: testPayloadFiles(t, "4.13.12", testConfigMap("registry", inProfile())),
+			}},
+			expected: &configv1.ClusterVersionCapabilitiesStatus{
+				EnabledCapabilities: []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole, imageRegistry},
+				KnownCapabilities:   []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole, imageRegistry},
+			},
+			expectedFetches: []string{currentImage},
+		},
+		{
+			name: "a manifest that already belonged to an enabled capability",
+			capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+				EnabledCapabilities: []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+				KnownCapabilities:   []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+			},
+			profile:        ptr.To(profile),
+			updateFiles:    testPayloadFiles(t, "4.14.0", testConfigMap("console", inProfile(configv1.ClusterVersionCapabilityConsole))),
+			currentVersion: "4.13.12",
+			currentImage:   currentImage,
+			fetcher: &fakePayloadFetcher{payloads: map[string][]extractedFile{
+				currentImage: testPayloadFiles(t, "4.13.12", testConfigMap("console", inProfile(configv1.ClusterVersionCapabilityConsole))),
+			}},
+			expected: &configv1.ClusterVersionCapabilitiesStatus{
+				EnabledCapabilities: []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+				KnownCapabilities:   []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+			},
+			expectedFetches: []string{currentImage},
+		},
+		{
+			name: "a manifest the cluster does not reconcile is not considered",
+			capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+				EnabledCapabilities: []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+				KnownCapabilities:   []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+			},
+			profile:        ptr.To(profile),
+			updateFiles:    testPayloadFiles(t, "4.14.0", testConfigMap("registry", inProfile(imageRegistry))),
+			currentVersion: "4.13.12",
+			currentImage:   currentImage,
+			fetcher: &fakePayloadFetcher{payloads: map[string][]extractedFile{
+				currentImage: testPayloadFiles(t, "4.13.12", testConfigMap("registry", inProfile(imageRegistry))),
+			}},
+			expected: &configv1.ClusterVersionCapabilitiesStatus{
+				EnabledCapabilities: []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+				KnownCapabilities:   []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+			},
+			expectedFetches: []string{currentImage},
+		},
+		{
+			name: "a manifest outside the cluster profile does not enable a capability",
+			capabilities: &configv1.ClusterVersionCapabilitiesStatus{
+				EnabledCapabilities: []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+				KnownCapabilities:   []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+			},
+			profile:        ptr.To(profile),
+			updateFiles:    testPayloadFiles(t, "4.14.0", testConfigMap("registry", outOfProfile(imageRegistry))),
+			currentVersion: "4.13.12",
+			currentImage:   currentImage,
+			fetcher: &fakePayloadFetcher{payloads: map[string][]extractedFile{
+				currentImage: testPayloadFiles(t, "4.13.12", testConfigMap("registry", outOfProfile())),
+			}},
+			expected: &configv1.ClusterVersionCapabilitiesStatus{
+				EnabledCapabilities: []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+				KnownCapabilities:   []configv1.ClusterVersionCapability{configv1.ClusterVersionCapabilityConsole},
+			},
+			expectedFetches: []string{currentImage},
+		},
+		{
+			name:           "the cluster already runs the release being extracted",
+			capabilities:   &configv1.ClusterVersionCapabilitiesStatus{},
+			profile:        ptr.To(profile),
+			updateFiles:    testPayloadFiles(t, "4.14.0", testConfigMap("registry", inProfile(imageRegistry))),
+			currentVersion: "4.14.0",
+			currentImage:   currentImage,
+			fetcher:        &fakePayloadFetcher{},
+			expected:       &configv1.ClusterVersionCapabilitiesStatus{},
+		},
+		{
+			name:           "the cluster reports no capabilities",
+			capabilities:   nil,
+			profile:        ptr.To(profile),
+			updateFiles:    testPayloadFiles(t, "4.14.0"),
+			currentVersion: "4.13.12",
+			currentImage:   currentImage,
+			fetcher:        &fakePayloadFetcher{},
+			error:          "the cluster does not report ClusterVersion status.capabilities",
+		},
+		{
+			name:           "the cluster reports no desired image",
+			capabilities:   &configv1.ClusterVersionCapabilitiesStatus{},
+			profile:        ptr.To(profile),
+			updateFiles:    testPayloadFiles(t, "4.14.0"),
+			currentVersion: "4.13.12",
+			currentImage:   "",
+			fetcher:        &fakePayloadFetcher{},
+			error:          "the cluster does not report ClusterVersion status.desired.image",
+		},
+		{
+			name:           "the extracted payload does not report its version",
+			capabilities:   &configv1.ClusterVersionCapabilitiesStatus{},
+			profile:        ptr.To(profile),
+			updateFiles:    nil,
+			currentVersion: "4.13.12",
+			currentImage:   currentImage,
+			fetcher:        &fakePayloadFetcher{},
+			error:          "unable to determine the version of the release being extracted: release metadata version is empty",
+		},
+		{
+			name:            "the payload of the running release cannot be read",
+			capabilities:    &configv1.ClusterVersionCapabilitiesStatus{},
+			profile:         ptr.To(profile),
+			updateFiles:     testPayloadFiles(t, "4.14.0"),
+			currentVersion:  "4.13.12",
+			currentImage:    currentImage,
+			fetcher:         &fakePayloadFetcher{err: fmt.Errorf("unauthorized")},
+			expectedFetches: []string{currentImage},
+			error:           fmt.Sprintf("unable to read the payload of the release the cluster is running, %s: unauthorized", currentImage),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := &manifest.InclusionConfiguration{Capabilities: tt.capabilities, Profile: tt.profile}
+			err := addImplicitlyEnabledCapabilities(config, tt.updateFiles, tt.currentVersion, tt.currentImage, tt.fetcher)
+			if (err == nil) != (tt.error == "") || (err != nil && err.Error() != tt.error) {
+				t.Fatalf("unexpected error: %v != %q", err, tt.error)
+			}
+			if diff := cmp.Diff(tt.expectedFetches, tt.fetcher.requested); diff != "" {
+				t.Errorf("unexpected payload fetches (-expected +actual):\n%s", diff)
+			}
+			if tt.error != "" {
+				return
+			}
+			if diff := cmp.Diff(tt.expected, tt.capabilities); diff != "" {
+				t.Errorf("unexpected capabilities (-expected +actual):\n%s", diff)
 			}
 		})
 	}

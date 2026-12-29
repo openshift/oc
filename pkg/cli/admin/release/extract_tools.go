@@ -15,7 +15,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -80,36 +79,6 @@ type installConfig struct {
 	Platform          map[string]interface{}                   `json:"platform"`
 	Capabilities      *configv1.ClusterVersionCapabilitiesSpec `json:"capabilities,omitempty"`
 	FeatureSet        configv1.FeatureSet                      `json:"featureSet,omitempty"`
-}
-
-// manifestInclusionConfiguration configures manifest inclusion, so
-// callers can opt in to new filtering options instead of having to
-// update existing call-sites, even if they do not need a new
-// filtering option.
-type manifestInclusionConfiguration struct {
-	// ExcludeIdentifier, if non-nil, excludes manifests that match the exclusion identifier.
-	ExcludeIdentifier *string
-
-	// RequiredFeatureSet, if non-nil, excludes manifests unless they match the desired feature set.
-	RequiredFeatureSet *string
-
-	// EnabledFeatureGates, if non-nil, excludes manifests unless they match the enabled feature gates.
-	EnabledFeatureGates sets.Set[string]
-
-	// RequiredMajorVersion, if non-nil, excludes manifests unless they match the required major version.
-	RequiredMajorVersion *uint64
-
-	// Profile, if non-nil, excludes manifests unless they match the cluster profile.
-	Profile *string
-
-	// Capabilities, if non-nil, excludes manifests unless they match the enabled cluster capabilities.
-	Capabilities *configv1.ClusterVersionCapabilitiesStatus
-
-	// Overrides excludes manifests for overridden resources.
-	Overrides []configv1.ComponentOverride
-
-	// Platform, if non-nil, excludes CredentialsRequests manifests unless they match the infrastructure platform.
-	Platform *string
 }
 
 type includer func(m *manifest.Manifest) error
@@ -1276,34 +1245,39 @@ func logCapabilitySetMayDiffer(capabilities *configv1.ClusterVersionCapabilities
 	}
 }
 
-func findClusterIncludeConfigFromInstallConfig(installConfigPath string, files []extractedFile, releaseVersion string) (manifestInclusionConfiguration, error) {
-	config := manifestInclusionConfiguration{}
+// findClusterIncludeConfigFromInstallConfig derives the inclusion configuration from an
+// install-config, for a cluster that does not exist yet. It also returns the platform the
+// install-config declares, which oc uses to select CredentialsRequests and which
+// library-go's filters do not cover.
+func findClusterIncludeConfigFromInstallConfig(installConfigPath string, files []extractedFile, releaseVersion string) (manifest.InclusionConfiguration, string, error) {
+	config := manifest.InclusionConfiguration{}
+	var platform string
 
 	installConfigBytes, err := os.ReadFile(installConfigPath)
 	if err != nil {
-		return config, err
+		return config, platform, err
 	}
 
 	data := installConfig{}
 
 	if err := yaml.Unmarshal(installConfigBytes, &data); err != nil {
-		return config, fmt.Errorf("failed to parse %s: %w", installConfigPath, err)
+		return config, platform, fmt.Errorf("failed to parse %s: %w", installConfigPath, err)
 	}
 
 	if data.APIVersion != "v1" {
-		return config, fmt.Errorf("unrecognized %s API version: %q (expected %q)", installConfigPath, data.APIVersion, "v1")
+		return config, platform, fmt.Errorf("unrecognized %s API version: %q (expected %q)", installConfigPath, data.APIVersion, "v1")
 	}
 
 	config.RequiredFeatureSet = ptr.To(string(data.FeatureSet))
 	config.Profile = ptr.To(manifest.DefaultClusterProfile) // assumption, but there's no install-config data about profile to give us more insight
 	for key := range data.Platform {
-		config.Platform = ptr.To(key)
+		platform = key
 	}
 
 	if data.Capabilities != nil {
 		config.Capabilities = &configv1.ClusterVersionCapabilitiesStatus{}
 		if enabled, ok := configv1.ClusterVersionCapabilitySets[data.Capabilities.BaselineCapabilitySet]; !ok {
-			return config, fmt.Errorf("unrecognized baselineCapabilitySet %q", data.Capabilities.BaselineCapabilitySet)
+			return config, platform, fmt.Errorf("unrecognized baselineCapabilitySet %q", data.Capabilities.BaselineCapabilitySet)
 		} else {
 			config.Capabilities.EnabledCapabilities = append(config.Capabilities.EnabledCapabilities, enabled...)
 		}
@@ -1323,39 +1297,44 @@ func findClusterIncludeConfigFromInstallConfig(installConfigPath string, files [
 		klog.Warningf("Failed to extract feature gates from release: %v", err)
 	} else {
 		config.EnabledFeatureGates = enabledFeatureGates
-		config.RequiredMajorVersion = releaseMajorVersion
+		config.MajorVersion = releaseMajorVersion
 	}
 
-	return config, nil
+	return config, platform, nil
 }
 
-func findClusterIncludeConfig(ctx context.Context, restConfig *rest.Config, releaseVersion string) (manifestInclusionConfiguration, error) {
-	config := manifestInclusionConfiguration{}
+// releasePayloadFetcher retrieves the files of a release payload, given the pull
+// specification of the release image holding it. *ExtractOptions implements it by running
+// a second extraction with the settings of the extraction in progress.
+type releasePayloadFetcher interface {
+	ReleasePayloadFiles(image string) ([]extractedFile, error)
+}
+
+// findClusterIncludeConfig derives the inclusion configuration from a connected cluster.
+// files are the files of the release payload being extracted, and payloads fetches the
+// payload of the release the cluster is currently running, both of which are needed to
+// work out the capabilities that an update would implicitly enable.
+//
+// It also returns the cluster's platform, which oc uses to select CredentialsRequests and
+// which library-go's filters do not cover.
+func findClusterIncludeConfig(ctx context.Context, restConfig *rest.Config, releaseVersion string, files []extractedFile, payloads releasePayloadFetcher) (manifest.InclusionConfiguration, string, error) {
+	config := manifest.InclusionConfiguration{}
+	var platform string
 
 	client, err := configv1client.NewForConfig(restConfig)
 	if err != nil {
-		return config, err
+		return config, platform, err
 	}
 
-	var currentVersion string
+	var currentVersion, currentImage string
 	if clusterVersion, err := client.ClusterVersions().Get(ctx, "version", metav1.GetOptions{}); err != nil {
-		return config, err
+		return config, platform, err
 	} else {
+		currentImage = clusterVersion.Status.Desired.Image
 		config.Overrides = clusterVersion.Spec.Overrides
 		config.Capabilities = &clusterVersion.Status.Capabilities
 
-		// FIXME: eventually pull in GetImplicitlyEnabledCapabilities from https://github.com/openshift/cluster-version-operator/blob/86e24d66119a73f50282b66a8d6f2e3518aa0e15/pkg/payload/payload.go#L237-L240 for cases where a minor update would implicitly enable some additional capabilities.  For now, 4.13 to 4.14 will always enable MachineAPI, ImageRegistry, etc..
 		currentVersion = clusterVersion.Status.Desired.Version
-		matches := regexp.MustCompile(`^(\d+[.]\d+)[.].*`).FindStringSubmatch(currentVersion)
-		if len(matches) < 2 {
-			return config, fmt.Errorf("failed to parse major.minor version from ClusterVersion status.desired.version %q", currentVersion)
-		} else if matches[1] == "4.13" {
-			build := configv1.ClusterVersionCapability("Build")
-			deploymentConfig := configv1.ClusterVersionCapability("DeploymentConfig")
-			imageRegistry := configv1.ClusterVersionCapability("ImageRegistry")
-			config.Capabilities.EnabledCapabilities = append(config.Capabilities.EnabledCapabilities, configv1.ClusterVersionCapabilityMachineAPI, build, deploymentConfig, imageRegistry)
-			config.Capabilities.KnownCapabilities = append(config.Capabilities.KnownCapabilities, configv1.ClusterVersionCapabilityMachineAPI, build, deploymentConfig, imageRegistry)
-		}
 
 		// The capability sets come from the cluster's ClusterVersion status, so they are
 		// the ones its own minor version defines. currentVersion is the desired version:
@@ -1367,7 +1346,7 @@ func findClusterIncludeConfig(ctx context.Context, restConfig *rest.Config, rele
 	}
 
 	if featureGate, err := client.FeatureGates().Get(ctx, "cluster", metav1.GetOptions{}); err != nil {
-		return config, err
+		return config, platform, err
 	} else {
 		config.RequiredFeatureSet = ptr.To(string(featureGate.Spec.FeatureSet))
 
@@ -1385,25 +1364,25 @@ func findClusterIncludeConfig(ctx context.Context, restConfig *rest.Config, rele
 
 	parsedVersion, err := semver.Parse(currentVersion)
 	if err != nil {
-		return config, err
+		return config, platform, err
 	}
-	config.RequiredMajorVersion = ptr.To(parsedVersion.Major)
+	config.MajorVersion = ptr.To(parsedVersion.Major)
 
 	if infrastructure, err := client.Infrastructures().Get(ctx, "cluster", metav1.GetOptions{}); err != nil {
-		return config, err
+		return config, platform, err
 	} else if infrastructure.Status.PlatformStatus == nil {
-		return config, fmt.Errorf("cluster infrastructure does not declare status.platformStatus: %v", infrastructure.Status)
+		return config, platform, fmt.Errorf("cluster infrastructure does not declare status.platformStatus: %v", infrastructure.Status)
 	} else {
-		config.Platform = ptr.To(strings.ToLower(string(infrastructure.Status.PlatformStatus.Type)))
+		platform = strings.ToLower(string(infrastructure.Status.PlatformStatus.Type))
 	}
 
 	appsClient, err := appsv1client.NewForConfig(restConfig)
 	if err != nil {
-		return config, err
+		return config, platform, err
 	}
 
 	if deployment, err := appsClient.Deployments("openshift-cluster-version").Get(ctx, "cluster-version-operator", metav1.GetOptions{}); err != nil {
-		return config, err
+		return config, platform, err
 	} else {
 		for _, container := range deployment.Spec.Template.Spec.Containers {
 			for _, env := range container.Env {
@@ -1415,13 +1394,180 @@ func findClusterIncludeConfig(ctx context.Context, restConfig *rest.Config, rele
 		}
 	}
 
-	return config, nil
+	// Extraction is still useful without this, with the same accuracy it had before the
+	// cluster's implicitly enabled capabilities were taken into account, so a failure here
+	// is reported rather than returned.
+	if err := addImplicitlyEnabledCapabilities(&config, files, currentVersion, currentImage, payloads); err != nil {
+		klog.Warningf("Unable to determine the capabilities that updating to the extracted release would implicitly enable, so manifests belonging to them may be missing: %v", err)
+	}
+
+	return config, platform, nil
 }
 
-func newIncluder(config manifestInclusionConfiguration) includer {
+func newIncluder(config manifest.InclusionConfiguration) includer {
 	return func(m *manifest.Manifest) error {
-		return m.Include(config.ExcludeIdentifier, config.RequiredFeatureSet, config.Profile, config.Capabilities, config.Overrides, config.EnabledFeatureGates, config.RequiredMajorVersion)
+		return m.Include(config.ExcludeIdentifier, config.RequiredFeatureSet, config.Profile, config.Capabilities, config.Overrides, config.EnabledFeatureGates, config.MajorVersion)
 	}
+}
+
+// reconciledManifests returns the manifests of a release payload that a cluster described
+// by config reconciles, applying every filter in config but two: capability enablement
+// and overrides.
+//
+// Filtering at all is needed because the comparison reads a manifest present in both
+// payloads as something the cluster reconciles, and concludes that the capability the
+// newer release gives it is implicitly enabled. Unfiltered, a manifest the cluster never
+// reconciles is read the same way. One carrying an include.release.openshift.io
+// annotation for a cluster profile other than this cluster's, for instance, would report
+// a capability that the update does not enable.
+//
+// Filtering by these particular rules is needed because they are the ones the
+// cluster-version-operator applies to every manifest as it loads a payload, in
+// pkg/payload.LoadUpdate, and oc is predicting what that operator will do. Filtering
+// more, or less, than it does would predict a cluster that does not exist.
+//
+// The two exceptions follow from that same principle. Capability enablement is left to
+// the caller because it is the question the comparison asks, and the operator defers it
+// in the same way, from load to apply. Overrides are left out because the operator's load
+// does not consider them: an unmanaged resource is not reconciled, so arguably it should
+// not imply a capability, but the operator counts it, and oc predicting what the cluster
+// will do is worth more than oc being right about what it should do.
+//
+// https://github.com/openshift/cluster-version-operator/blob/6758ea6eef52b8a683914748243405624e73627c/pkg/payload/payload.go#L222
+func reconciledManifests(files []extractedFile, config *manifest.InclusionConfiguration, majorVersion *uint64) []manifest.Manifest {
+	var manifests []manifest.Manifest
+	for _, file := range files {
+		for i := range file.manifests {
+			if err := file.manifests[i].Include(config.ExcludeIdentifier, config.RequiredFeatureSet, config.Profile, nil, nil, config.EnabledFeatureGates, majorVersion); err != nil {
+				klog.V(4).Infof("Excluding %s from the capability comparison: %v", file.manifests[i].String(), err)
+				continue
+			}
+			manifests = append(manifests, file.manifests[i])
+		}
+	}
+	return manifests
+}
+
+// releaseMetadataVersion returns the version a release payload reports for itself in its
+// release-metadata file.
+func releaseMetadataVersion(files []extractedFile) (semver.Version, error) {
+	releaseMetadata := struct {
+		Version string `json:"version"`
+	}{}
+
+	for _, file := range files {
+		if file.name != "release-metadata" {
+			continue
+		}
+		if err := json.Unmarshal(file.rawData, &releaseMetadata); err != nil {
+			return semver.Version{}, fmt.Errorf("unable to load release metadata from release payload: %w", err)
+		}
+	}
+
+	if releaseMetadata.Version == "" {
+		return semver.Version{}, fmt.Errorf("release metadata version is empty")
+	}
+
+	parsedVersion, err := semver.Parse(releaseMetadata.Version)
+	if err != nil {
+		return semver.Version{}, fmt.Errorf("failed to parse release metadata version %s: %w", releaseMetadata.Version, err)
+	}
+
+	return parsedVersion, nil
+}
+
+// addImplicitlyEnabledCapabilities adds to capabilities the ones that a cluster running
+// the release in currentImage would implicitly enable by updating to the release whose
+// payload is updateFiles. A capability is implicitly enabled when a manifest the cluster
+// already reconciles joins that capability in the newer release: the cluster keeps
+// reconciling the manifest, so the capability comes along with it, whether or not the
+// cluster ever asked for it.
+//
+// Without this, such manifests are excluded from the extraction although the updated
+// cluster would reconcile them, which is what OCPBUGS-25869 reported for the image
+// registry's CredentialsRequest on a 4.13 to 4.14 update.
+//
+// The payload of the running release has to be fetched to work this out, so nothing is
+// fetched when the cluster already runs the version of the release being extracted: there
+// is no update then, and no capability can be implicitly enabled. Versions are compared
+// rather than payloads, which is a shortcut: two payloads can carry the same version, and
+// a cluster running one of those while the other is extracted is told about no implicitly
+// enabled capability. Establishing that two payloads are the same would mean resolving
+// both references to a digest, which is more than this shortcut costs.
+func addImplicitlyEnabledCapabilities(
+	config *manifest.InclusionConfiguration,
+	updateFiles []extractedFile,
+	currentVersion string,
+	currentImage string,
+	payloads releasePayloadFetcher,
+) error {
+	capabilities := config.Capabilities
+	if capabilities == nil {
+		return fmt.Errorf("the cluster does not report ClusterVersion status.capabilities")
+	}
+
+	updateVersion, err := releaseMetadataVersion(updateFiles)
+	if err != nil {
+		return fmt.Errorf("unable to determine the version of the release being extracted: %w", err)
+	}
+
+	if updateVersion.String() == currentVersion {
+		klog.V(2).Infof("The cluster is already running %s, so updating to it implicitly enables no capability.", currentVersion)
+		return nil
+	}
+
+	if currentImage == "" {
+		return fmt.Errorf("the cluster does not report ClusterVersion status.desired.image")
+	}
+
+	klog.V(2).Infof("Reading the manifests of %s, the release the cluster is currently running, to compare its capabilities with %s.", currentImage, updateVersion)
+	currentFiles, err := payloads.ReleasePayloadFiles(currentImage)
+	if err != nil {
+		return fmt.Errorf("unable to read the payload of the release the cluster is running, %s: %w", currentImage, err)
+	}
+
+	currentPayloadVersion, err := releaseMetadataVersion(currentFiles)
+	if err != nil {
+		return fmt.Errorf("unable to determine the version of the release the cluster is running: %w", err)
+	}
+
+	// Mirrors the cluster-version-operator's own call, which passes the cluster's
+	// capabilities and feature gates for both payloads and differs only in the major
+	// version, because the manifests it passes have already been filtered on everything
+	// but capability enablement when their payload was loaded.
+	implicitlyEnabled := manifest.GetImplicitlyEnabledCapabilities(
+		reconciledManifests(updateFiles, config, ptr.To(updateVersion.Major)),
+		reconciledManifests(currentFiles, config, ptr.To(currentPayloadVersion.Major)),
+		manifest.InclusionConfiguration{
+			Capabilities:        capabilities,
+			EnabledFeatureGates: config.EnabledFeatureGates,
+			MajorVersion:        ptr.To(updateVersion.Major),
+		},
+		manifest.InclusionConfiguration{
+			Capabilities:        capabilities,
+			EnabledFeatureGates: config.EnabledFeatureGates,
+			MajorVersion:        ptr.To(currentPayloadVersion.Major),
+		},
+		nil,
+	)
+
+	if implicitlyEnabled.Len() == 0 {
+		klog.V(2).Infof("Updating from %s to %s implicitly enables no capability.", currentPayloadVersion, updateVersion)
+		return nil
+	}
+
+	klog.Infof("Updating from %s to %s implicitly enables these capabilities: %s", currentPayloadVersion, updateVersion, sets.List(implicitlyEnabled))
+	capabilities.EnabledCapabilities = appendMissingCapabilities(capabilities.EnabledCapabilities, implicitlyEnabled)
+	capabilities.KnownCapabilities = appendMissingCapabilities(capabilities.KnownCapabilities, implicitlyEnabled)
+
+	return nil
+}
+
+// appendMissingCapabilities returns capabilities followed by the members of add that it
+// does not already contain, in sorted order.
+func appendMissingCapabilities(capabilities []configv1.ClusterVersionCapability, add sets.Set[configv1.ClusterVersionCapability]) []configv1.ClusterVersionCapability {
+	missing := add.Difference(sets.New(capabilities...))
+	return append(capabilities, sets.List(missing)...)
 }
 
 // extractFeatureGatesFromFiles extracts FeatureGate manifests from the release payload
@@ -1430,20 +1576,13 @@ func extractFeatureGatesFromFiles(files []extractedFile, featureSet, profile str
 	enabledFeatureGates := sets.Set[string]{}
 
 	featureGateManifests := []configv1.FeatureGate{}
-	releaseMetadata := struct {
-		Version string `json:"version"`
-	}{}
+
+	parsedVersion, err := releaseMetadataVersion(files)
+	if err != nil {
+		return enabledFeatureGates, nil, err
+	}
 
 	for _, file := range files {
-		// Extract the release metadata so that we can work out the release version.
-		if file.name == "release-metadata" {
-			if err := json.Unmarshal(file.rawData, &releaseMetadata); err != nil {
-				return enabledFeatureGates, nil, fmt.Errorf("unable to load release metadata from release payload: %w", err)
-			}
-
-			continue
-		}
-
 		// Process each manifest in the file
 		for _, m := range file.manifests {
 			if m.GVK.Group == "config.openshift.io" && m.GVK.Version == "v1" && m.GVK.Kind == "FeatureGate" {
@@ -1457,15 +1596,6 @@ func extractFeatureGatesFromFiles(files []extractedFile, featureSet, profile str
 				featureGateManifests = append(featureGateManifests, *featureGate)
 			}
 		}
-	}
-
-	if releaseMetadata.Version == "" {
-		return enabledFeatureGates, nil, fmt.Errorf("release metadata version is empty")
-	}
-
-	parsedVersion, err := semver.Parse(releaseMetadata.Version)
-	if err != nil {
-		return enabledFeatureGates, nil, fmt.Errorf("failed to parse release metadata version %s: %w", releaseMetadata.Version, err)
 	}
 
 	for _, featureGate := range featureGateManifests {
@@ -1483,7 +1613,7 @@ func extractFeatureGatesFromFiles(files []extractedFile, featureSet, profile str
 		}
 	}
 
-	klog.V(4).Infof("Successfully extracted %d feature gates for version %s", enabledFeatureGates.Len(), releaseMetadata.Version)
+	klog.V(4).Infof("Successfully extracted %d feature gates for version %s", enabledFeatureGates.Len(), parsedVersion)
 	return enabledFeatureGates, ptr.To(parsedVersion.Major), nil
 }
 
