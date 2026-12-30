@@ -9,8 +9,6 @@ import (
 	"testing"
 	"text/tabwriter"
 
-	configv1alpha1 "github.com/openshift/api/config/v1alpha1"
-
 	v1 "github.com/openshift/api/quota/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -51,7 +49,6 @@ var DescriberCoverageExceptions = []reflect.Type{
 	reflect.TypeOf(&buildv1.BuildLog{}),                              // normal users don't ever look at these
 	reflect.TypeOf(&buildv1.BuildLogOptions{}),                       // normal users don't ever look at these
 	reflect.TypeOf(&buildv1.BinaryBuildRequestOptions{}),             // normal users don't ever look at these
-	reflect.TypeOf(&configv1alpha1.Backup{}),                         // normal users don't ever look at these
 	reflect.TypeOf(&buildv1.BuildRequest{}),                          // normal users don't ever look at these
 	reflect.TypeOf(&appsv1.DeploymentConfigRollback{}),               // normal users don't ever look at these
 	reflect.TypeOf(&appsv1.DeploymentLog{}),                          // normal users don't ever look at these
@@ -144,6 +141,7 @@ var MissingDescriberGVKExceptions = []schema.GroupVersionKind{
 	{Group: "etcd.openshift.io", Version: "v1alpha1", Kind: "PacemakerCluster"},
 	{Group: "etcd.openshift.io", Version: "v1", Kind: "PacemakerCluster"},
 	{Group: "apiextensions.openshift.io", Version: "v1alpha1", Kind: "CompatibilityRequirement"},
+	{Group: "apiextensions.openshift.io", Version: "v1", Kind: "CompatibilityRequirement"},
 }
 
 func TestDescriberCoverage(t *testing.T) {

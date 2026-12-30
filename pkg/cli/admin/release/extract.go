@@ -319,21 +319,7 @@ func (o *ExtractOptions) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	opts := extract.NewExtractOptions(genericiooptions.IOStreams{Out: o.Out, ErrOut: o.ErrOut})
-	opts.ParallelOptions = o.ParallelOptions
-	opts.SecurityOptions = o.SecurityOptions
-	opts.FilterOptions = o.FilterOptions
-	opts.FileDir = o.FileDir
-	opts.OnlyFiles = true
-	opts.ICSPFile = o.ICSPFile
-	opts.IDMSFile = o.IDMSFile
-	opts.Mappings = []extract.Mapping{
-		{
-			ImageRef: ref,
-
-			From: "release-manifests/",
-		},
-	}
+	opts := o.newPayloadExtractOptions(ref)
 
 	imageMetadataCallbacks := []extract.ImageMetadataFunc{}
 	if o.ImageMetadataCallback != nil {
@@ -342,9 +328,21 @@ func (o *ExtractOptions) Run(ctx context.Context) error {
 
 	var metadataVerifyMsg string
 
+	// releaseVersion records the version of the release being extracted, as recorded in the
+	// release image. It is only consumed by log messages, so failing to determine it is
+	// not fatal.
+	var releaseVersion releaseVersionRecorder
+
 	verifier := imagemanifest.NewVerifier()
 	imageMetadataCallbacks = append(imageMetadataCallbacks, func(m *extract.Mapping, dgst, contentDigest digest.Digest, config *dockerv1client.DockerImageConfig, manifestListDigest digest.Digest) {
 		verifier.Verify(dgst, contentDigest)
+		// opts.Mappings has a single element, the release image, so this callback is
+		// expected to run exactly once: keep the first version recorded. Should that ever
+		// stop holding, the recorder says so instead of silently reporting whichever
+		// image happened to be handled last.
+		if version := releaseVersionFromImageConfig(config); version != "" {
+			releaseVersion.Record(version)
+		}
 		if len(ref.Ref.ID) > 0 {
 			metadataVerifyMsg = fmt.Sprintf("Extracted release payload created at %s", config.Created.Format(time.RFC3339))
 		} else {
@@ -358,63 +356,10 @@ func (o *ExtractOptions) Run(ctx context.Context) error {
 		}
 	}
 
-	var manifestErrs []error
+	collector := &payloadFileCollector{}
 	// o.ExtractManifests implies o.File == ""
 	if o.ExtractManifests {
-		opts.TarEntryCallback = func(hdr *tar.Header, _ extract.LayerInfo, r io.Reader) (bool, error) {
-			if hdr.Name == "image-references" {
-				buf := &bytes.Buffer{}
-				if _, err := io.Copy(buf, r); err != nil {
-					return false, fmt.Errorf("unable to load image-references from release payload: %w", err)
-				}
-
-				o.ImageReferences = &imagev1.ImageStream{}
-				if err := json.Unmarshal(buf.Bytes(), o.ImageReferences); err != nil {
-					return false, fmt.Errorf("unable to load image-references from release payload: %w", err)
-				}
-				if o.ImageReferences.APIVersion != "image.openshift.io/v1" {
-					return false, fmt.Errorf("unrecognized image-references in release payload: API version %q is not image.openshift.io/v1", o.ImageReferences.APIVersion)
-				} else if o.ImageReferences.Kind != "ImageStream" {
-					return false, fmt.Errorf("unrecognized image-references in release payload: kind %q is not ImageStream", o.ImageReferences.Kind)
-				}
-
-				o.files = append(o.files, extractedFile{
-					name:    hdr.Name,
-					rawData: buf.Bytes(),
-				})
-				return true, nil
-			} else if hdr.Name == "release-metadata" {
-				buf := &bytes.Buffer{}
-				if _, err := io.Copy(buf, r); err != nil {
-					return false, err
-				}
-				o.files = append(o.files, extractedFile{
-					name:    hdr.Name,
-					rawData: buf.Bytes(),
-				})
-				return true, nil
-			}
-
-			if ext := path.Ext(hdr.Name); len(ext) == 0 || !(ext == ".yaml" || ext == ".yml" || ext == ".json") {
-				return true, nil
-			}
-			klog.V(4).Infof("Found manifest %s", hdr.Name)
-			ms, err := manifest.ParseManifests(r)
-			if err != nil {
-				manifestErrs = append(manifestErrs, fmt.Errorf("error parsing %s: %w", hdr.Name, err))
-				return true, nil
-			}
-
-			if len(ms) == 0 {
-				return true, nil
-			}
-
-			o.files = append(o.files, extractedFile{
-				name:      hdr.Name,
-				manifests: ms,
-			})
-			return true, nil
-		}
+		opts.TarEntryCallback = collector.TarEntryCallback
 	}
 
 	fileFound := false
@@ -432,6 +377,9 @@ func (o *ExtractOptions) Run(ctx context.Context) error {
 	if err := opts.Run(); err != nil {
 		return err
 	}
+
+	o.files = collector.files
+	o.ImageReferences = collector.imageReferences
 
 	if metadataVerifyMsg != "" {
 		if o.File == "" && o.Out != nil {
@@ -455,32 +403,37 @@ func (o *ExtractOptions) Run(ctx context.Context) error {
 
 	// Only output manifest errors if manifests were being extracted.
 	// Do not return an error so current operation, e.g. mirroring, continues.
-	if o.ExtractManifests && len(manifestErrs) > 0 {
-		fmt.Fprintf(o.ErrOut, "Errors: %s\n", errorList(manifestErrs))
+	if o.ExtractManifests && len(collector.errs) > 0 {
+		fmt.Fprintf(o.ErrOut, "Errors: %s\n", errorList(collector.errs))
 	}
 
 	expectedProviderSpecKind := credRequestCloudProviderSpecKindMapping[o.Cloud]
 
 	include := func(m *manifest.Manifest) error { return nil } // default to including everything
 	if o.Included {
+		// opts.Run has returned, so no metadata callback is still in flight; take the
+		// lock anyway to keep the read ordered against the callback writes.
+		extractedReleaseVersion := releaseVersion.Load()
+
 		context := "connected cluster"
-		inclusionConfig := manifestInclusionConfiguration{}
+		inclusionConfig := manifest.InclusionConfiguration{}
+		var platform string
 		if o.InstallConfig == "" {
-			inclusionConfig, err = findClusterIncludeConfig(ctx, o.RESTConfig)
+			inclusionConfig, platform, err = findClusterIncludeConfig(ctx, o.RESTConfig, extractedReleaseVersion, o.files, o)
 		} else {
-			inclusionConfig, err = findClusterIncludeConfigFromInstallConfig(o.InstallConfig, o.files)
+			inclusionConfig, platform, err = findClusterIncludeConfigFromInstallConfig(o.InstallConfig, o.files, extractedReleaseVersion)
 			context = o.InstallConfig
 		}
 		if err != nil {
 			return err
 		}
-		if inclusionConfig.Platform != nil {
-			if o.Cloud != "" && *inclusionConfig.Platform != o.Cloud {
-				return fmt.Errorf("--cloud %q set, but %s has %q", o.Cloud, context, *inclusionConfig.Platform)
+		if platform != "" {
+			if o.Cloud != "" && platform != o.Cloud {
+				return fmt.Errorf("--cloud %q set, but %s has %q", o.Cloud, context, platform)
 			}
 			var ok bool
-			if expectedProviderSpecKind, ok = credRequestCloudProviderSpecKindMapping[*inclusionConfig.Platform]; !ok {
-				return fmt.Errorf("unrecognized platform for CredentialsRequests: %q", *inclusionConfig.Platform)
+			if expectedProviderSpecKind, ok = credRequestCloudProviderSpecKindMapping[platform]; !ok {
+				return fmt.Errorf("unrecognized platform for CredentialsRequests: %q", platform)
 			}
 		}
 		include = newIncluder(inclusionConfig)
@@ -670,6 +623,190 @@ func (o *ExtractOptions) extractGit(dir string) error {
 		return kcmdutil.ErrExit
 	}
 	return nil
+}
+
+// payloadFileCollector buffers the contents of a release payload as the payload image's
+// layers are walked, so that the files can be processed once the whole payload is known.
+type payloadFileCollector struct {
+	// files holds the collected files, in the order they were read.
+	files []extractedFile
+
+	// imageReferences holds the parsed image-references file, if the payload had one.
+	imageReferences *imagev1.ImageStream
+
+	// errs holds one error per manifest that could not be parsed. Collection continues
+	// after a parse failure, so that one unreadable manifest does not hide the rest of
+	// the payload.
+	errs []error
+}
+
+// TarEntryCallback collects one entry of a release payload. It is an extract.TarEntryFunc,
+// and the payload is complete once the extraction it was passed to has finished.
+func (c *payloadFileCollector) TarEntryCallback(hdr *tar.Header, _ extract.LayerInfo, r io.Reader) (bool, error) {
+	if hdr.Name == "image-references" {
+		buf := &bytes.Buffer{}
+		if _, err := io.Copy(buf, r); err != nil {
+			return false, fmt.Errorf("unable to load image-references from release payload: %w", err)
+		}
+
+		c.imageReferences = &imagev1.ImageStream{}
+		if err := json.Unmarshal(buf.Bytes(), c.imageReferences); err != nil {
+			return false, fmt.Errorf("unable to load image-references from release payload: %w", err)
+		}
+		if c.imageReferences.APIVersion != "image.openshift.io/v1" {
+			return false, fmt.Errorf("unrecognized image-references in release payload: API version %q is not image.openshift.io/v1", c.imageReferences.APIVersion)
+		} else if c.imageReferences.Kind != "ImageStream" {
+			return false, fmt.Errorf("unrecognized image-references in release payload: kind %q is not ImageStream", c.imageReferences.Kind)
+		}
+
+		c.files = append(c.files, extractedFile{
+			name:    hdr.Name,
+			rawData: buf.Bytes(),
+		})
+		return true, nil
+	} else if hdr.Name == "release-metadata" {
+		buf := &bytes.Buffer{}
+		if _, err := io.Copy(buf, r); err != nil {
+			return false, err
+		}
+		c.files = append(c.files, extractedFile{
+			name:    hdr.Name,
+			rawData: buf.Bytes(),
+		})
+		return true, nil
+	}
+
+	if ext := path.Ext(hdr.Name); len(ext) == 0 || !(ext == ".yaml" || ext == ".yml" || ext == ".json") {
+		return true, nil
+	}
+	klog.V(4).Infof("Found manifest %s", hdr.Name)
+	ms, err := manifest.ParseManifests(r)
+	if err != nil {
+		c.errs = append(c.errs, fmt.Errorf("error parsing %s: %w", hdr.Name, err))
+		return true, nil
+	}
+
+	if len(ms) == 0 {
+		return true, nil
+	}
+
+	c.files = append(c.files, extractedFile{
+		name:      hdr.Name,
+		manifests: ms,
+	})
+	return true, nil
+}
+
+// newPayloadExtractOptions returns options that read the release-manifests directory out of
+// the release image at ref, using the transport, mirroring and verification settings of the
+// extraction in progress.
+func (o *ExtractOptions) newPayloadExtractOptions(ref imagesource.TypedImageReference) *extract.ExtractOptions {
+	opts := extract.NewExtractOptions(genericiooptions.IOStreams{Out: o.Out, ErrOut: o.ErrOut})
+	opts.ParallelOptions = o.ParallelOptions
+	opts.SecurityOptions = o.SecurityOptions
+	opts.FilterOptions = o.FilterOptions
+	opts.FileDir = o.FileDir
+	opts.OnlyFiles = true
+	opts.ICSPFile = o.ICSPFile
+	opts.IDMSFile = o.IDMSFile
+	opts.Mappings = []extract.Mapping{
+		{
+			ImageRef: ref,
+
+			From: "release-manifests/",
+		},
+	}
+	return opts
+}
+
+// ReleasePayloadFiles returns the files of the release payload held in image. It serves
+// callers that have to inspect a release other than the one being extracted, such as the
+// one a connected cluster is currently running, so it buffers the payload in memory and
+// writes nothing to disk.
+func (o *ExtractOptions) ReleasePayloadFiles(image string) ([]extractedFile, error) {
+	ref, err := imagesource.ParseReference(image)
+	if err != nil {
+		return nil, err
+	}
+
+	opts := o.newPayloadExtractOptions(ref)
+	collector := &payloadFileCollector{}
+	opts.TarEntryCallback = collector.TarEntryCallback
+
+	verifier := imagemanifest.NewVerifier()
+	opts.ImageMetadataCallback = func(m *extract.Mapping, dgst, contentDigest digest.Digest, config *dockerv1client.DockerImageConfig, manifestListDigest digest.Digest) {
+		verifier.Verify(dgst, contentDigest)
+	}
+
+	if err := opts.Run(); err != nil {
+		return nil, err
+	}
+
+	if !verifier.Verified() {
+		err := fmt.Errorf("the release image %s failed content verification and may have been tampered with", image)
+		if !o.SecurityOptions.SkipVerification {
+			return nil, err
+		}
+		fmt.Fprintf(o.ErrOut, "warning: %v\n", err)
+	}
+
+	// The caller only looks at which manifests a release contains, so a manifest that
+	// cannot be parsed is reported and skipped rather than failing the extraction.
+	if len(collector.errs) > 0 {
+		fmt.Fprintf(o.ErrOut, "Errors reading %s: %s\n", image, errorList(collector.errs))
+	}
+
+	return collector.files, nil
+}
+
+// releaseVersionRecorder keeps the first release version recorded and ignores the rest.
+// The metadata callbacks may be invoked in parallel, so access is synchronized (the
+// verifier uses the same lock-based guard). The zero value is ready to use.
+type releaseVersionRecorder struct {
+	mu      sync.Mutex
+	version string
+}
+
+// Record stores the first version passed and discards later, different versions with a
+// warning. Recording the same version repeatedly is a no-op.
+func (r *releaseVersionRecorder) Record(version string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.version == "" {
+		r.version = version
+		return
+	}
+	if r.version != version {
+		klog.Warningf("Ignoring release version %q from an additional image; the release being extracted was already determined to be %q.", version, r.version)
+	}
+}
+
+// Load returns the recorded version, or the empty string when none was recorded.
+func (r *releaseVersionRecorder) Load() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.version
+}
+
+// releaseVersionFromImageConfig returns the version of the release recorded in the release
+// image's configuration. When it cannot be determined, it logs why and returns the empty
+// string rather than an error.
+func releaseVersionFromImageConfig(config *dockerv1client.DockerImageConfig) string {
+	switch {
+	case config == nil:
+		klog.V(2).Info("Cannot determine the version of the release being extracted: the image has no configuration.")
+	case config.Config == nil:
+		klog.V(2).Info("Cannot determine the version of the release being extracted: the image configuration has no container configuration.")
+	default:
+		version, ok := config.Config.Labels[annotationReleaseVersion]
+		if !ok {
+			klog.V(2).Infof("Cannot determine the version of the release being extracted: the image configuration has no %q label.", annotationReleaseVersion)
+			break
+		}
+		klog.V(4).Infof("The version of the release being extracted is %q.", version)
+		return version
+	}
+	return ""
 }
 
 func validCloudValues() []string {

@@ -13,6 +13,9 @@ const (
 	// This is an internal annotation to indicate the source image was not derived
 	// from an image stream or existing release but was manually specified.
 	annotationReleaseOverride = "io.openshift.release.override"
+	// This LABEL is set on release images to the name of the release they
+	// contain, e.g. "4.14.0-rc.0".
+	annotationReleaseVersion = "io.openshift.release"
 	// This LABEL is set on images to indicate the manifest digest that was used
 	// as the base layer for the release image (usually the cluster-version-operator).
 	annotationReleaseBaseImageDigest = "io.openshift.release.base-image-digest"

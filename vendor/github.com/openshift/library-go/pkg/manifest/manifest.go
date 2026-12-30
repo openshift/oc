@@ -21,6 +21,7 @@ import (
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/klog/v2"
 )
 
 const (
@@ -557,4 +558,156 @@ func isFeatureGate(gvk schema.GroupVersionKind) bool {
 
 func isCustomResource(gvk schema.GroupVersionKind) bool {
 	return gvk.Group == "apiextensions.k8s.io" && gvk.Kind == "CustomResourceDefinition"
+}
+
+// InclusionConfiguration configures manifest inclusion, so
+// callers can opt in to new filtering options instead of having to
+// update existing call-sites, even if they do not need a new
+// filtering option.
+type InclusionConfiguration struct {
+	// ExcludeIdentifier, if non-nil, excludes manifests that match the exclusion identifier.
+	ExcludeIdentifier *string
+
+	// RequiredFeatureSet, if non-nil, excludes manifests unless they match the desired feature set.
+	RequiredFeatureSet *string
+
+	// Profile, if non-nil, excludes manifests unless they match the cluster profile.
+	Profile *string
+
+	// Capabilities, if non-nil, excludes manifests unless they match the enabled cluster capabilities.
+	Capabilities *configv1.ClusterVersionCapabilitiesStatus
+
+	// Overrides excludes manifests for overridden resources.
+	Overrides []configv1.ComponentOverride
+
+	// EnabledFeatureGates, if non-nil, excludes manifests with a feature gate requirement
+	// that the set does not satisfy. Nil and empty differ: a nil set does no feature gate
+	// filtering at all, while an empty one enables no feature gate and so excludes every
+	// manifest that requires one.
+	EnabledFeatureGates sets.Set[string]
+
+	// MajorVersion, if non-nil, excludes manifests unless they match the major version.
+	MajorVersion *uint64
+}
+
+// GetImplicitlyEnabledCapabilities returns the capabilities that an update implicitly enables.
+//
+// A capability is implicitly enabled when a resource the cluster already reconciles joins it in
+// the release being updated to. Refusing to reconcile that resource after the update would be a
+// regression, so the capability comes along with the update even though nothing asked for it.
+//
+// The two manifest sets are, in order, the manifests of the release the cluster is updating to
+// and the manifests of the release currently running on the cluster. Each has its own inclusion
+// configuration, because what the cluster reconciles is decided separately for each release: a
+// manifest may, for instance, carry a feature gate annotation in one release and not the other.
+// The configurations decide which manifests the cluster reconciles; they are applied here with
+// unknown capabilities allowed, since a newer release may define capabilities this cluster has
+// never heard of. Only a manifest the update release excludes on capability grounds implies
+// anything: one excluded by any other filter would stay excluded however its capabilities were
+// enabled.
+//
+// What differs between the two configurations is the release-specific filtering. Capabilities
+// is not that: it describes the cluster rather than a release, so both configurations are
+// expected to carry the same one. Giving them different capabilities asks what a cluster that
+// has two enablement states at once would reconcile, which is not a question about any cluster,
+// and the answer reflects that.
+//
+// currentImplicitlyEnabled is the set of capabilities already implicitly enabled on the cluster,
+// that is, those it must treat as enabled even though the ClusterVersion does not request them.
+// They count as enabled when the current release is filtered, so a caller is free to leave them
+// out of the current configuration's capabilities. What comes back is that set as the update
+// leaves it.
+func GetImplicitlyEnabledCapabilities(
+	updatePayloadManifests []Manifest,
+	currentPayloadManifests []Manifest,
+	updateManifestInclusionConfiguration InclusionConfiguration,
+	currentManifestInclusionConfiguration InclusionConfiguration,
+	currentImplicitlyEnabled sets.Set[configv1.ClusterVersionCapability],
+) sets.Set[configv1.ClusterVersionCapability] {
+	ret := currentImplicitlyEnabled.Clone()
+	for _, updateManifest := range updatePayloadManifests {
+		updateManErr := updateManifest.IncludeAllowUnknownCapabilities(
+			updateManifestInclusionConfiguration.ExcludeIdentifier,
+			updateManifestInclusionConfiguration.RequiredFeatureSet,
+			updateManifestInclusionConfiguration.Profile,
+			updateManifestInclusionConfiguration.Capabilities,
+			updateManifestInclusionConfiguration.Overrides,
+			updateManifestInclusionConfiguration.EnabledFeatureGates,
+			updateManifestInclusionConfiguration.MajorVersion,
+			true,
+		)
+		// update manifest is enabled, no need to check
+		if updateManErr == nil {
+			continue
+		}
+		// The manifest is excluded, but only a capability can be implicitly enabled by
+		// this comparison, so an exclusion on any other ground implies nothing: enabling
+		// a capability would leave the manifest just as excluded as it is now. Repeating
+		// the check with no capability filtering tells the two apart, since what remains
+		// is every other filter.
+		if err := updateManifest.IncludeAllowUnknownCapabilities(
+			updateManifestInclusionConfiguration.ExcludeIdentifier,
+			updateManifestInclusionConfiguration.RequiredFeatureSet,
+			updateManifestInclusionConfiguration.Profile,
+			nil,
+			updateManifestInclusionConfiguration.Overrides,
+			updateManifestInclusionConfiguration.EnabledFeatureGates,
+			updateManifestInclusionConfiguration.MajorVersion,
+			true,
+		); err != nil {
+			klog.V(4).Infof("%s is excluded from the update payload for a reason other than capabilities, so it implicitly enables none: %v",
+				updateManifest.String(), err)
+			continue
+		}
+		// A capability the cluster already has implicitly enabled is enabled as far as
+		// reconciliation goes, even though the ClusterVersion does not request it, so the
+		// current release is filtered with it counted among the enabled capabilities.
+		currentCapabilities := withImplicitlyEnabled(currentManifestInclusionConfiguration.Capabilities, currentImplicitlyEnabled)
+		for _, currentManifest := range currentPayloadManifests {
+			if !updateManifest.SameResourceID(currentManifest) {
+				continue
+			}
+			// current manifest is disabled, no need to check
+			if err := currentManifest.IncludeAllowUnknownCapabilities(
+				currentManifestInclusionConfiguration.ExcludeIdentifier,
+				currentManifestInclusionConfiguration.RequiredFeatureSet,
+				currentManifestInclusionConfiguration.Profile,
+				currentCapabilities,
+				currentManifestInclusionConfiguration.Overrides,
+				currentManifestInclusionConfiguration.EnabledFeatureGates,
+				currentManifestInclusionConfiguration.MajorVersion,
+				true,
+			); err != nil {
+				continue
+			}
+			// Capabilities is optional, and a nil one carries no enablement information,
+			// so there is nothing to subtract on its account.
+			var currentlyEnabled []configv1.ClusterVersionCapability
+			if currentManifestInclusionConfiguration.Capabilities != nil {
+				currentlyEnabled = currentManifestInclusionConfiguration.Capabilities.EnabledCapabilities
+			}
+			newImplicitlyEnabled := sets.New[configv1.ClusterVersionCapability](updateManifest.GetManifestCapabilities()...).
+				Difference(sets.New[configv1.ClusterVersionCapability](currentManifest.GetManifestCapabilities()...)).
+				Difference(currentImplicitlyEnabled).
+				Difference(sets.New[configv1.ClusterVersionCapability](currentlyEnabled...))
+			ret = ret.Union(newImplicitlyEnabled)
+			if newImplicitlyEnabled.Len() > 0 {
+				klog.V(2).Infof("%s has changed and is now part of one or more disabled capabilities. The following capabilities will be implicitly enabled: %s",
+					updateManifest.String(), sets.List(newImplicitlyEnabled))
+			}
+		}
+	}
+	return ret
+}
+
+// withImplicitlyEnabled returns capabilities with implicitlyEnabled counted among its enabled
+// and known capabilities. The argument is left untouched.
+func withImplicitlyEnabled(capabilities *configv1.ClusterVersionCapabilitiesStatus, implicitlyEnabled sets.Set[configv1.ClusterVersionCapability]) *configv1.ClusterVersionCapabilitiesStatus {
+	if capabilities == nil || implicitlyEnabled.Len() == 0 {
+		return capabilities
+	}
+	merged := *capabilities
+	merged.EnabledCapabilities = sets.List(sets.New(capabilities.EnabledCapabilities...).Union(implicitlyEnabled))
+	merged.KnownCapabilities = sets.List(sets.New(capabilities.KnownCapabilities...).Union(implicitlyEnabled))
+	return &merged
 }
