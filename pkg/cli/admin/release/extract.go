@@ -342,28 +342,20 @@ func (o *ExtractOptions) Run(ctx context.Context) error {
 
 	var metadataVerifyMsg string
 
-	// releaseVersion is the version of the release being extracted, as recorded in the
+	// releaseVersion records the version of the release being extracted, as recorded in the
 	// release image. It is only consumed by log messages, so failing to determine it is
-	// not fatal. The metadata callbacks may be invoked in parallel, so access is
-	// synchronized (the verifier is guarded the same way).
-	var releaseVersionLock sync.Mutex
-	var releaseVersion string
+	// not fatal.
+	var releaseVersion releaseVersionRecorder
 
 	verifier := imagemanifest.NewVerifier()
 	imageMetadataCallbacks = append(imageMetadataCallbacks, func(m *extract.Mapping, dgst, contentDigest digest.Digest, config *dockerv1client.DockerImageConfig, manifestListDigest digest.Digest) {
 		verifier.Verify(dgst, contentDigest)
+		// opts.Mappings has a single element, the release image, so this callback is
+		// expected to run exactly once: keep the first version recorded. Should that ever
+		// stop holding, the recorder says so instead of silently reporting whichever
+		// image happened to be handled last.
 		if version := releaseVersionFromImageConfig(config); version != "" {
-			// opts.Mappings has a single element, the release image, so this callback is
-			// expected to run exactly once. Should that ever stop holding, keep the first
-			// version and say so, instead of silently reporting whichever image happened
-			// to be handled last.
-			releaseVersionLock.Lock()
-			if releaseVersion == "" {
-				releaseVersion = version
-			} else if releaseVersion != version {
-				klog.Warningf("Ignoring release version %q from an additional image; the release being extracted was already determined to be %q.", version, releaseVersion)
-			}
-			releaseVersionLock.Unlock()
+			releaseVersion.Record(version)
 		}
 		if len(ref.Ref.ID) > 0 {
 			metadataVerifyMsg = fmt.Sprintf("Extracted release payload created at %s", config.Created.Format(time.RFC3339))
@@ -485,9 +477,7 @@ func (o *ExtractOptions) Run(ctx context.Context) error {
 	if o.Included {
 		// opts.Run has returned, so no metadata callback is still in flight; take the
 		// lock anyway to keep the read ordered against the callback writes.
-		releaseVersionLock.Lock()
-		extractedReleaseVersion := releaseVersion
-		releaseVersionLock.Unlock()
+		extractedReleaseVersion := releaseVersion.Load()
 
 		context := "connected cluster"
 		inclusionConfig := manifestInclusionConfiguration{}
@@ -696,6 +686,35 @@ func (o *ExtractOptions) extractGit(dir string) error {
 		return kcmdutil.ErrExit
 	}
 	return nil
+}
+
+// releaseVersionRecorder keeps the first release version recorded and ignores the rest.
+// The metadata callbacks may be invoked in parallel, so access is synchronized (the
+// verifier uses the same lock-based guard). The zero value is ready to use.
+type releaseVersionRecorder struct {
+	mu      sync.Mutex
+	version string
+}
+
+// Record stores the first version passed and discards later, different versions with a
+// warning. Recording the same version repeatedly is a no-op.
+func (r *releaseVersionRecorder) Record(version string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.version == "" {
+		r.version = version
+		return
+	}
+	if r.version != version {
+		klog.Warningf("Ignoring release version %q from an additional image; the release being extracted was already determined to be %q.", version, r.version)
+	}
+}
+
+// Load returns the recorded version, or the empty string when none was recorded.
+func (r *releaseVersionRecorder) Load() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.version
 }
 
 // releaseVersionFromImageConfig returns the version of the release recorded in the release
