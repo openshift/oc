@@ -1253,7 +1253,7 @@ func (o *NewOptions) write(r io.Reader, is *imageapi.ImageStream, now time.Time)
 			config.Config.Labels = make(map[string]string)
 
 			// explicitly set release info
-			config.Config.Labels["io.openshift.release"] = is.Name
+			config.Config.Labels[annotationReleaseVersion] = is.Name
 			config.History = []dockerv1client.DockerConfigHistory{
 				{Comment: "Release image for OpenShift", Created: now},
 			}

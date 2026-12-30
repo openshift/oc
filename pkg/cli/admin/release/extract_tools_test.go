@@ -3,6 +3,10 @@ package release
 import (
 	"bytes"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
+
+	configv1 "github.com/openshift/api/config/v1"
 )
 
 func Test_copyAndReplace(t *testing.T) {
@@ -262,6 +266,182 @@ func Test_copyAndReplace(t *testing.T) {
 			actual := w.String()
 			if actual != tt.expected {
 				t.Fatalf("unexpected response body: %q != %q", actual, tt.expected)
+			}
+		})
+	}
+}
+
+func Test_sameMinorVersion(t *testing.T) {
+	tests := []struct {
+		name     string
+		a        string
+		b        string
+		expected bool
+	}{
+		{
+			name:     "identical versions",
+			a:        "4.14.0",
+			b:        "4.14.0",
+			expected: true,
+		},
+		{
+			name:     "same minor, different patch",
+			a:        "4.14.0",
+			b:        "4.14.12",
+			expected: true,
+		},
+		{
+			name:     "same minor, pre-release on one side",
+			a:        "4.14.0-rc.0",
+			b:        "4.14.5",
+			expected: true,
+		},
+		{
+			name:     "same minor, leading v tolerated",
+			a:        "v4.21.0",
+			b:        "4.21.3",
+			expected: true,
+		},
+		{
+			name:     "different minor",
+			a:        "4.13.12",
+			b:        "4.14.0",
+			expected: false,
+		},
+		{
+			name:     "different major",
+			a:        "4.19.0",
+			b:        "5.19.0",
+			expected: false,
+		},
+		{
+			name:     "unparseable first version",
+			a:        "unknown",
+			b:        "4.14.0",
+			expected: false,
+		},
+		{
+			name:     "unparseable second version",
+			a:        "4.14.0",
+			b:        "",
+			expected: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if actual := sameMinorVersion(tt.a, tt.b); actual != tt.expected {
+				t.Errorf("sameMinorVersion(%q, %q) = %t, expected %t", tt.a, tt.b, actual, tt.expected)
+			}
+		})
+	}
+}
+
+func Test_capabilitySetMayDifferMessages(t *testing.T) {
+	tests := []struct {
+		name          string
+		capabilities  *configv1.ClusterVersionCapabilitiesSpec
+		source        string
+		sourceVersion string
+		targetVersion string
+		expected      []string
+	}{
+		{
+			name:          "same minor version, nothing may differ",
+			capabilities:  &configv1.ClusterVersionCapabilitiesSpec{BaselineCapabilitySet: configv1.ClusterVersionCapabilitySetCurrent},
+			source:        "this 'oc'",
+			sourceVersion: "4.14.1",
+			targetVersion: "4.14.3",
+			expected:      nil,
+		},
+		{
+			name:          "different minor version with a vCurrent baseline",
+			capabilities:  &configv1.ClusterVersionCapabilitiesSpec{BaselineCapabilitySet: configv1.ClusterVersionCapabilitySetCurrent},
+			source:        "this 'oc'",
+			sourceVersion: "4.13.12",
+			targetVersion: "4.14.0",
+			expected: []string{
+				"Because the 4.14.0 release being extracted is not the same minor version as this 'oc' (4.13.12), the actual vCurrent capability set may differ.",
+				"Because the 4.14.0 release being extracted is not the same minor version as this 'oc' (4.13.12), the known capability set may differ.",
+			},
+		},
+		{
+			name:          "different minor version with a pinned baseline",
+			capabilities:  &configv1.ClusterVersionCapabilitiesSpec{BaselineCapabilitySet: configv1.ClusterVersionCapabilitySet4_13},
+			source:        "the connected cluster",
+			sourceVersion: "4.13.12",
+			targetVersion: "4.14.0",
+			expected: []string{
+				"Because the 4.14.0 release being extracted is not the same minor version as the connected cluster (4.13.12), the known capability set may differ.",
+			},
+		},
+		{
+			name:          "unset capabilities default to the vCurrent baseline",
+			capabilities:  nil,
+			source:        "the connected cluster",
+			sourceVersion: "4.13.12",
+			targetVersion: "4.14.0",
+			expected: []string{
+				"Because the 4.14.0 release being extracted is not the same minor version as the connected cluster (4.13.12), the actual vCurrent capability set may differ.",
+				"Because the 4.14.0 release being extracted is not the same minor version as the connected cluster (4.13.12), the known capability set may differ.",
+			},
+		},
+		{
+			name:          "unset baseline defaults to vCurrent",
+			capabilities:  &configv1.ClusterVersionCapabilitiesSpec{},
+			source:        "the connected cluster",
+			sourceVersion: "4.13.12",
+			targetVersion: "4.14.0",
+			expected: []string{
+				"Because the 4.14.0 release being extracted is not the same minor version as the connected cluster (4.13.12), the actual vCurrent capability set may differ.",
+				"Because the 4.14.0 release being extracted is not the same minor version as the connected cluster (4.13.12), the known capability set may differ.",
+			},
+		},
+		{
+			name:          "unknown target version",
+			capabilities:  &configv1.ClusterVersionCapabilitiesSpec{BaselineCapabilitySet: configv1.ClusterVersionCapabilitySetNone},
+			source:        "this 'oc'",
+			sourceVersion: "4.21.0",
+			targetVersion: "",
+			expected: []string{
+				"Because the version of the release being extracted is unknown, and it may not be the same minor version as this 'oc' (4.21.0), the known capability set may differ.",
+			},
+		},
+		{
+			name:          "unknown source version",
+			capabilities:  &configv1.ClusterVersionCapabilitiesSpec{BaselineCapabilitySet: configv1.ClusterVersionCapabilitySetNone},
+			source:        "this 'oc'",
+			sourceVersion: "unknown",
+			targetVersion: "4.14.0",
+			expected: []string{
+				"Because the version of this 'oc' cannot be determined, and the 4.14.0 release being extracted may not be the same minor version, the known capability set may differ.",
+			},
+		},
+		{
+			name:          "unparseable nonempty target version",
+			capabilities:  &configv1.ClusterVersionCapabilitiesSpec{BaselineCapabilitySet: configv1.ClusterVersionCapabilitySetNone},
+			source:        "this 'oc'",
+			sourceVersion: "4.21.0",
+			targetVersion: "custom-release",
+			expected: []string{
+				"Because the version of the release being extracted (\"custom-release\") cannot be parsed, and it may not be the same minor version as this 'oc' (4.21.0), the known capability set may differ.",
+			},
+		},
+		{
+			name:          "unparseable versions on both sides",
+			capabilities:  &configv1.ClusterVersionCapabilitiesSpec{BaselineCapabilitySet: configv1.ClusterVersionCapabilitySetNone},
+			source:        "this 'oc'",
+			sourceVersion: "unknown",
+			targetVersion: "custom-release",
+			expected: []string{
+				"Because the version of this 'oc' cannot be determined, and the custom-release release being extracted may not be the same minor version, the known capability set may differ.",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			actual := capabilitySetMayDifferMessages(tt.capabilities, tt.source, tt.sourceVersion, tt.targetVersion)
+			if diff := cmp.Diff(tt.expected, actual); diff != "" {
+				t.Errorf("unexpected messages (-expected +actual):\n%s", diff)
 			}
 		})
 	}
