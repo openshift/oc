@@ -128,7 +128,7 @@ func NewRepository() Repository {
 func NewRepositoryWithEnv(env []string) Repository {
 	return &repository{
 		git: func(dir string, args ...string) (string, string, error) {
-			return command("git", dir, env, args...)
+			return gitCommand("git", dir, env, args...)
 		},
 		timedGit: func(timeout time.Duration, dir string, args ...string) (string, string, error) {
 			return timedCommand(timeout, "git", dir, env, args...)
@@ -147,7 +147,7 @@ func NewRepositoryForBinary(gitBinaryPath string) Repository {
 func NewRepositoryForBinaryWithEnvironment(gitBinaryPath string, env []string) Repository {
 	return &repository{
 		git: func(dir string, args ...string) (string, string, error) {
-			return command(gitBinaryPath, dir, env, args...)
+			return gitCommand(gitBinaryPath, dir, env, args...)
 		},
 		timedGit: func(timeout time.Duration, dir string, args ...string) (string, string, error) {
 			return timedCommand(timeout, gitBinaryPath, dir, env, args...)
@@ -430,10 +430,11 @@ func (r *repository) GetInfo(location string) (*SourceInfo, []error) {
 	return info, errors
 }
 
-// command executes an external command in the given directory.
-// The command's standard out and error are trimmed and returned as strings
-// It may return the type *GitError if the command itself fails.
-func command(name, dir string, env []string, args ...string) (stdout, stderr string, err error) {
+// gitCommand keeps automatic maintenance in the foreground so detached Git
+// helpers don't accumulate as zombies in containers without a reaping PID 1.
+// Git 2.47 added maintenance.autoDetach; older versions use gc.autoDetach.
+func gitCommand(name, dir string, env []string, args ...string) (stdout, stderr string, err error) {
+	args = append([]string{"-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false"}, args...)
 	return timedCommand(noCommandTimeout, name, dir, env, args...)
 }
 
