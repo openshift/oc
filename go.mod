@@ -187,3 +187,5 @@ replace github.com/apcera/gssapi => github.com/openshift/gssapi v0.0.0-201610102
 replace golang.org/x/crypto => github.com/openshift-sustaining/crypto v0.24.0-sec.4.1
 
 replace golang.org/x/net => github.com/openshift-sustaining/net v0.35.0-sec.4
+
+replace github.com/klauspost/compress => github.com/openshift-sustaining/compress v1.17.6-sec.1
